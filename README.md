@@ -58,6 +58,29 @@ flowchart LR
 
 ---
 
+## Quick Start with an AI Agent (Copy & Paste)
+
+Using **Claude Code**, **Antigravity**, **Cursor**, **Codex**, or **OpenCode**? Paste this prompt to have your agent deploy the stack, configure `.env`, connect to your Wii U, and run the 1-click Auto-Installer setup for you:
+
+````text
+Set up Wii U Downloader Web from https://github.com/tylermiranda/wiiu-downloader-web for me.
+
+1. Read https://raw.githubusercontent.com/tylermiranda/wiiu-downloader-web/main/AGENTS.md, compose.yaml, and .env.example first.
+2. Ask me for any details you can't detect automatically: target host/directory, data & downloads paths (with matching PUID/PGID), timezone, optional SERVER_NAME, my server's LAN IP (for CALLBACK_URL), my Wii U's LAN IP, and an optional HTTPS URL + email if I want iOS Web Push notifications.
+3. Download compose.yaml and .env.example, write .env (never commit it), ensure directories have the right ownership, and start the stack with `docker compose pull && docker compose up -d`.
+4. Verify `/api/health` and `/api/config`.
+5. Configure my Wii U IP and LAN `callback_url` via `PUT /api/settings`, run `POST /api/ftp/test`, and if my Wii U is online with Aroma FTPiiU enabled, trigger the 1-click install of `WiiUAutoInstaller.wuhb` + `wiiload.wps` via `POST /api/wiiu/install-wiiload`.
+6. Remind me to reboot my Wii U once so Aroma loads `wiiload.wps`, then run `POST /api/storage/scan` to verify end-to-end storage reporting.
+
+Important guardrails:
+- `CALLBACK_URL` must be a plain HTTP LAN URL reachable from my Wii U (e.g. `http://192.168.1.50:8840`, never localhost).
+- Keep port 8840 LAN/VPN-only (no built-in auth).
+````
+
+*(Working from a local git clone? Agents automatically pick up [`AGENTS.md`](AGENTS.md) at the repository root with the full API reference, safety invariants, and build/test commands.)*
+
+---
+
 ## Quick Start (Docker Compose)
 
 Prebuilt multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry on every release.
