@@ -1,17 +1,16 @@
 /*
  * Wii U Auto-Installer & Storage Manager (Aroma)
  *
- * Launched remotely over wiiload by wiiu-downloader-web's wiiu-ftp-worker.
- * Supports three manifest modes (.wiiu-autoinstall.cfg):
- *   - mode=install   : Installs queued WUP folders strictly to USB storage
- *                      (MCP_INSTALL_TARGET_USB — never internal NAND).
- *   - mode=scan      : Scans USB HDD + SD Card capacity/free space and lists
- *                      all installed USB games/updates/DLC with exact sizes.
- *   - mode=uninstall : Safely uninstalls requested USB-only games/updates/DLC
- *                      via MCP_UninstallTitleAsync (always preserves /usr/save/).
- *
- * Every session finishes by POSTing a live USB/SD storage + USB title inventory
- * snapshot to the server (/api/storage/report) and exiting cleanly to the Wii U Menu.
+ * Dual-mode Aroma companion homebrew for wiiu-downloader-web:
+ *   1. Remote wiiload launch (manifest present on startup):
+ *      Executes mode=install, mode=scan, or mode=uninstall, reports live progress
+ *      and USB/SD storage telemetry to the server, and exits cleanly to Wii U Menu.
+ *   2. Manual launch from Wii U Menu (no manifest on startup):
+ *      Enters Keep-Awake Sync Mode — pauses Auto Power-Down (IMDisableAPD) without
+ *      modifying System Settings, keeps Aroma's ftpiiu_plugin running for long FTP
+ *      queues, automatically executes manifests as games finish uploading, supports
+ *      GamePad screen standby ([Y]), optional auto-exit after queue finishes ([X]),
+ *      and instant return to Wii U Menu ([B] / [HOME]).
  */
 
 #include <arpa/inet.h>
@@ -39,13 +38,15 @@
 #include <coreinit/title.h>
 #include <mocha/mocha.h>
 #include <sysapp/launch.h>
-#include <whb/log.h>
-#include <whb/log_console.h>
+#include <vpad/input.h>
 #include <whb/proc.h>
+
+#include "ui.h"
 
 #define SD_POSIX_INSTALL_DIR "fs:/vol/external01/install"
 #define MANIFEST_PATH        "fs:/vol/external01/install/.wiiu-autoinstall.cfg"
 #define RESULT_PATH          "fs:/vol/external01/install/.wiiu-autoinstall-result.cfg"
+#define SYNC_AWAKE_PATH      "fs:/vol/external01/wiiu/apps/.wiiu-sync-awake"
 #define MCP_SD_INSTALL_ROOT  "/vol/app_sd/install"
 #define SD_FSA_PATH          "/vol/external01"
 #define USB1_PATH            "/vol/storage_usb01"
@@ -53,6 +54,7 @@
 
 #define MAX_JOBS 64
 #define MAX_USB_TITLES 2048
+#define AUTO_EXIT_QUIET_SECS 300
 
 typedef struct {
     int64_t job_id;
@@ -89,6 +91,8 @@ typedef struct {
     size_t len;
     size_t cap;
 } StrBuf;
+
+static UiState gUi;
 
 static bool sbInit(StrBuf *sb, size_t initialCap) {
     sb->data = (char *)malloc(initialCap);
@@ -160,11 +164,6 @@ static void glueMcpCallback(MCPInstallTitleInfo *info, McpCallbackData *data) {
     ptr[1] = (uint32_t)data;
 }
 
-static void drawLine(const char *msg) {
-    WHBLogPrintf("%s", msg);
-    WHBLogConsoleDraw();
-}
-
 static void trimLine(char *s) {
     size_t len = strlen(s);
     while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ')) {
@@ -214,6 +213,16 @@ static bool isAllowedTitleId(uint64_t tid) {
 
 static bool isUsbTitlePath(const char *p) {
     return p && strncmp(p, "/vol/storage_usb", 16) == 0;
+}
+
+static void formatHumanBytes(uint64_t bytes, char *out, size_t outSize) {
+    const double gb = 1024.0 * 1024.0 * 1024.0;
+    const double mb = 1024.0 * 1024.0;
+    if ((double)bytes >= gb) {
+        snprintf(out, outSize, "%.2f GB", (double)bytes / gb);
+    } else {
+        snprintf(out, outSize, "%.1f MB", (double)bytes / mb);
+    }
 }
 
 /* Sends all bytes on a non-blocking TCP socket with bounded select() waits. */
@@ -361,6 +370,18 @@ static void appendResultFile(int64_t jobId, const char *folder, const char *stat
     fclose(f);
 }
 
+static void writeSyncAwakeMarker(bool active) {
+    if (!active) {
+        unlink(SYNC_AWAKE_PATH);
+        return;
+    }
+    FILE *f = fopen(SYNC_AWAKE_PATH, "w");
+    if (f) {
+        fprintf(f, "sync_awake=1\n");
+        fclose(f);
+    }
+}
+
 static bool fsaDirExists(FSAClientHandle fsa, const char *path) {
     FSADirectoryHandle dh;
     if (FSAOpenDir(fsa, path, &dh) == FS_ERROR_OK) {
@@ -387,6 +408,14 @@ static uint64_t getDeviceFreeBytes(FSAClientHandle fsa, const char *path) {
         return freeBytes;
     }
     return 0;
+}
+
+static void refreshStorageCards(FSAClientHandle fsa, const char *usbPath, int usbTitleCount) {
+    uint64_t usbTotal = getDeviceTotalBytes(fsa, usbPath);
+    uint64_t usbFree  = getDeviceFreeBytes(fsa, usbPath);
+    uint64_t sdTotal  = getDeviceTotalBytes(fsa, SD_FSA_PATH);
+    uint64_t sdFree   = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+    uiSetStorage(&gUi, usbTotal, usbFree, sdTotal, sdFree, usbTitleCount);
 }
 
 static uint64_t posixDirSize(const char *dirPath) {
@@ -430,7 +459,7 @@ static void removeDirRecursive(const char *dirPath) {
     rmdir(dirPath);
 }
 
-static bool loadManifest(Manifest *m) {
+static bool loadManifest(Manifest *m, bool requireEndMarker) {
     memset(m, 0, sizeof(*m));
     copyBounded(m->mode, sizeof(m->mode), "install");
     m->delete_sd = true;
@@ -440,10 +469,16 @@ static bool loadManifest(Manifest *m) {
         return false;
     }
 
+    bool sawEnd = false;
     char line[768];
     while (fgets(line, sizeof(line), f)) {
         trimLine(line);
-        if (!line[0] || line[0] == '#') continue;
+        if (!line[0]) continue;
+        if (strcmp(line, "#END") == 0) {
+            sawEnd = true;
+            break;
+        }
+        if (line[0] == '#') continue;
 
         if (strncmp(line, "mode=", 5) == 0) {
             copyBounded(m->mode, sizeof(m->mode), line + 5);
@@ -493,6 +528,9 @@ static bool loadManifest(Manifest *m) {
     }
     fclose(f);
 
+    if (requireEndMarker && !sawEnd) {
+        return false;
+    }
     if (strcmp(m->mode, "scan") == 0) {
         return true;
     }
@@ -506,19 +544,13 @@ static const char *describeMCPError(uint32_t code) {
     switch (code) {
         case 0xFFFBF3E2: return "Missing title.tmd in install folder (0xFFFBF3E2)";
         case 0xFFFBF43F: return "Corrupt or incomplete WUP files (0xFFFBF43F)";
-        case 0xFFFBF440: return "Invalid or unsigned ticket — check Aroma sigpatches (0xFFFBF440)";
+        case 0xFFFBF440: return "Invalid or unsigned ticket - check Aroma sigpatches (0xFFFBF440)";
         case 0xFFFBF441: return "Invalid title.tik / signature check failed (0xFFFBF441)";
         case 0xFFFBF446: return "Bad title.tik / missing sigpatches (0xFFFBF446)";
-        case 0xFFFCFFE9: return "USB storage access failed — check USB drive connection (0xFFFCFFE9)";
+        case 0xFFFCFFE9: return "USB storage access failed - check USB drive (0xFFFCFFE9)";
         case 0xFFFBFFCB: return "Not enough free space on USB drive (0xFFFBFFCB)";
         case 0xFFFBF27B: return "Install base game to USB first before DLC/update (0xFFFBF27B)";
         default: return NULL;
-    }
-}
-
-static void sleepSeconds(int secs) {
-    for (int i = 0; i < secs * 10 && WHBProcIsRunning(); i++) {
-        OSSleepTicks(OSMillisecondsToTicks(100));
     }
 }
 
@@ -555,34 +587,22 @@ static void collectAndReportStorage(
     const char *trigger,
     const char *triggerLabel
 ) {
-    drawLine("\nScanning Wii U USB & SD storage...");
+    const char *srv = m->server_name[0] ? m->server_name : "server";
+    uiSetTask(&gUi, "STORAGE TELEMETRY", "Scanning Wii U USB & SD Storage", "Reading capacities and installed USB titles...", UI_TONE_INFO);
+    uiSetIndeterminate(&gUi, "Querying CafeOS MCP...");
+    uiPresent(&gUi);
 
     uint64_t usbTotal = getDeviceTotalBytes(fsa, usbPath);
-    uint64_t usbFree = getDeviceFreeBytes(fsa, usbPath);
-    uint64_t sdTotal = getDeviceTotalBytes(fsa, SD_FSA_PATH);
-    uint64_t sdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
-
-    if (usbTotal > 0) {
-        uint64_t usbUsed = (usbTotal > usbFree) ? (usbTotal - usbFree) : 0;
-        WHBLogPrintf("  USB HDD: %.2f GB used / %.2f GB total (%.2f GB free)",
-                     (double)usbUsed / (1024.0 * 1024.0 * 1024.0),
-                     (double)usbTotal / (1024.0 * 1024.0 * 1024.0),
-                     (double)usbFree / (1024.0 * 1024.0 * 1024.0));
-    } else {
-        WHBLogPrintf("  USB HDD: not detected");
-    }
-    if (sdTotal > 0) {
-        uint64_t sdUsed = (sdTotal > sdFree) ? (sdTotal - sdFree) : 0;
-        WHBLogPrintf("  SD Card: %.2f GB used / %.2f GB total (%.2f GB free)",
-                     (double)sdUsed / (1024.0 * 1024.0 * 1024.0),
-                     (double)sdTotal / (1024.0 * 1024.0 * 1024.0),
-                     (double)sdFree / (1024.0 * 1024.0 * 1024.0));
-    }
-    WHBLogConsoleDraw();
+    uint64_t usbFree  = getDeviceFreeBytes(fsa, usbPath);
+    uint64_t sdTotal  = getDeviceTotalBytes(fsa, SD_FSA_PATH);
+    uint64_t sdFree   = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+    uiSetStorage(&gUi, usbTotal, usbFree, sdTotal, sdFree, -1);
+    uiPresent(&gUi);
 
     StrBuf sb;
     if (!sbInit(&sb, 16384)) {
-        drawLine("  WARNING: Out of memory building storage report");
+        uiAddLog(&gUi, UI_TONE_WARN, "WARN", "Out of memory building storage report");
+        uiPresent(&gUi);
         return;
     }
 
@@ -638,6 +658,15 @@ static void collectAndReportStorage(
                     (unsigned long long)dirSz
                 );
                 reportedTitles++;
+
+                if ((i % 12) == 0 && usbCount > 0) {
+                    int pct = (int)(((i + 1) * 90ULL) / usbCount);
+                    char pctStr[16], detailStr[48];
+                    snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
+                    snprintf(detailStr, sizeof(detailStr), "Measured %u / %u USB entries", (unsigned int)(i + 1), (unsigned int)usbCount);
+                    uiSetProgress(&gUi, pct, pctStr, detailStr);
+                    uiPresent(&gUi);
+                }
             }
             free(list);
         }
@@ -645,26 +674,39 @@ static void collectAndReportStorage(
 
     sbAppendf(&sb, "]}");
 
-    const char *srv = m->server_name[0] ? m->server_name : "server";
-    WHBLogPrintf("  Found %u USB titles. Sending report to %s...", (unsigned int)reportedTitles, srv);
-    WHBLogConsoleDraw();
+    uiSetStorage(&gUi, usbTotal, usbFree, sdTotal, sdFree, (int)reportedTitles);
+    char syncMsg[96];
+    snprintf(syncMsg, sizeof(syncMsg), "Sending %u USB titles to %s...", (unsigned int)reportedTitles, srv);
+    uiSetTask(&gUi, "STORAGE TELEMETRY", "Syncing Storage Snapshot", syncMsg, UI_TONE_INFO);
+    uiSetProgress(&gUi, 95, "95%", syncMsg);
+    uiPresent(&gUi);
+
     if (postJsonToServer(m, "/api/storage/report", sb.data, sb.len)) {
-        WHBLogPrintf("  Storage report synced to %s!", srv);
-        WHBLogConsoleDraw();
+        uiSetProgress(&gUi, 100, "100%", "Storage report synced");
+        uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Synced %u USB titles & capacities to %s", (unsigned int)reportedTitles, srv);
     } else {
-        WHBLogPrintf("  WARNING: Could not reach %s for storage report", srv);
-        WHBLogConsoleDraw();
+        uiAddLog(&gUi, UI_TONE_WARN, "WARN", "Could not reach %s for storage report", srv);
     }
+    uiPresent(&gUi);
     sbFree(&sb);
 }
 
-static void runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest *m, const char *usbPath) {
+static int runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest *m, const char *usbPath, bool stayInSyncMode) {
+    uiSetMode(&gUi, "USB UNINSTALL", UI_TONE_WARN);
+    uiSetFooter(&gUi, "[B] Cancel remaining after current", "Saves Always Preserved");
+
     uint32_t liveCount = 0;
     MCPTitleListType *liveList = fetchUsbTitleList(mcpHandle, &liveCount);
     if (!liveList) {
-        drawLine("ERROR: Could not read installed USB titles from MCP");
-        sleepSeconds(4);
-        return;
+        uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+        uiSetTask(&gUi, "UNINSTALL FAILED", "Unable to read USB title list", "MCP_TitleListByDeviceType returned an error", UI_TONE_ERROR);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Could not read installed USB titles from MCP");
+        uiClearProgress(&gUi);
+        uiPresent(&gUi);
+        if (!stayInSyncMode) {
+            uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        }
+        return 0;
     }
 
     int succeeded = 0;
@@ -672,18 +714,22 @@ static void runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest
     char lastLabel[160] = "";
 
     for (int i = 0; i < m->uninstall_count && WHBProcIsRunning(); i++) {
+        if (uiPollCancelRequested(&gUi)) {
+            break;
+        }
         const UninstallJob *u = &m->uninstalls[i];
-        WHBLogPrintf("\n[%d/%d] Uninstalling %s", i + 1, m->uninstall_count, u->name);
-        WHBLogConsoleDraw();
+        char stepBuf[48];
+        snprintf(stepBuf, sizeof(stepBuf), "UNINSTALL %d OF %d", i + 1, m->uninstall_count);
+        uiSetTask(&gUi, stepBuf, u->name, "Verifying USB title target (saves preserved)...", UI_TONE_WARN);
+        uiSetIndeterminate(&gUi, "Removing USB title...");
+        uiPresent(&gUi);
 
-        /* Strict USB-only + game/update/DLC/demo allowlist (NEVER NAND, NEVER saves). */
         if (!isAllowedTitleId(u->title_id) || !isUsbTitlePath(u->path)) {
-            drawLine("  REFUSED: Title is not an allowlisted USB game/update/DLC.");
+            uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Refused non-allowlisted target: %s", u->name);
             failed++;
             continue;
         }
 
-        /* Cross-verify titleId against live MCP USB list and use authoritative path. */
         char verifiedPath[64] = "";
         for (uint32_t k = 0; k < liveCount; k++) {
             if (liveList[k].titleId == u->title_id) {
@@ -697,7 +743,7 @@ static void runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest
             }
         }
         if (!verifiedPath[0]) {
-            drawLine("  Skipped: title not found on USB drive (already uninstalled?)");
+            uiAddLog(&gUi, UI_TONE_WARN, "WARN", "Skipped %s (not found on USB drive)", u->name);
             failed++;
             continue;
         }
@@ -707,31 +753,36 @@ static void runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest
         McpCallbackData cbData;
         glueMcpCallback(&info, &cbData);
 
+        uiSetTask(&gUi, stepBuf, u->name, "Uninstalling title binaries from USB...", UI_TONE_WARN);
+        uiPresent(&gUi);
+
         MCPError err = MCP_UninstallTitleAsync(mcpHandle, verifiedPath, &info);
         if (err != 0) {
-            WHBLogPrintf("  FAILED to start uninstall: 0x%08X", (uint32_t)err);
-            WHBLogConsoleDraw();
+            uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Start uninstall failed (0x%08X): %s", (uint32_t)err, u->name);
             failed++;
             continue;
         }
 
         while (cbData.processing) {
-            WHBProcIsRunning();
-            OSSleepTicks(OSMillisecondsToTicks(150));
+            uiPollCancelRequested(&gUi);
+            uiSetIndeterminate(&gUi, "Removing from USB HDD...");
+            uiPresent(&gUi);
+            OSSleepTicks(OSMillisecondsToTicks(180));
         }
 
         if (cbData.err != 0) {
-            WHBLogPrintf("  FAILED: uninstall error 0x%08X", (uint32_t)cbData.err);
-            WHBLogConsoleDraw();
+            uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Uninstall failed (0x%08X): %s", (uint32_t)cbData.err, u->name);
             failed++;
             continue;
         }
 
-        drawLine("  Uninstalled from USB! (Save data preserved)");
+        uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Uninstalled %s (save data preserved)", u->name);
         if (!lastLabel[0]) {
             copyBounded(lastLabel, sizeof(lastLabel), u->name);
         }
         succeeded++;
+        refreshStorageCards(fsa, usbPath, -1);
+        uiPresent(&gUi);
     }
 
     free(liveList);
@@ -746,293 +797,343 @@ static void runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest
     }
     collectAndReportStorage(fsa, mcpHandle, m, usbPath, "uninstall", summary);
 
-    WHBLogPrintf("\nDone! Uninstalled: %d, Failed: %d. Returning to Wii U Menu...", succeeded, failed);
-    WHBLogConsoleDraw();
-    sleepSeconds(failed > 0 ? 4 : 2);
+    char doneStatus[96];
+    snprintf(doneStatus, sizeof(doneStatus), "Uninstalled: %d  |  Failed: %d", succeeded, failed);
+    uiSetMode(&gUi, failed > 0 ? "FINISHED" : "COMPLETE", failed > 0 ? UI_TONE_WARN : UI_TONE_SUCCESS);
+    uiSetTask(&gUi, "SESSION COMPLETE", "USB Uninstall Complete", doneStatus, failed > 0 ? UI_TONE_WARN : UI_TONE_SUCCESS);
+    uiSetProgress(&gUi, 100, "100%", stayInSyncMode ? "Returning to Keep-Awake Sync" : "Returning to Wii U Menu");
+    gUi.cancel_requested = false;
+    uiPresent(&gUi);
+    if (!stayInSyncMode) {
+        uiWaitSecondsOrExit(&gUi, failed > 0 ? 4 : 2, "Menu in");
+    }
+    return succeeded;
 }
 
-static void runInstallSession() {
-    if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) {
-        drawLine("ERROR: Mocha_InitLibrary failed (is Aroma running?)");
-        sleepSeconds(5);
-        return;
+/* Executes a single manifest (scan, uninstall, or install). Returns count of titles processed. */
+static int executeManifest(FSAClientHandle fsa, const char *usbPath, int usbTarget, const Manifest *manifest, bool stayInSyncMode) {
+    if (manifest->server_name[0]) {
+        uiSetHeaderServer(&gUi, manifest->server_name);
     }
 
-    FSAInit();
-    FSAClientHandle fsa = FSAAddClient(NULL);
-    if (fsa < 0) {
-        drawLine("ERROR: FSAAddClient failed");
-        sleepSeconds(5);
-        FSAShutdown();
-        Mocha_DeInitLibrary();
-        return;
+    if (strcmp(manifest->mode, "scan") == 0) {
+        uiSetMode(&gUi, "STORAGE SCAN", UI_TONE_INFO);
+        uiSetFooter(&gUi, "Reading Wii U USB HDD & SD card...", "USB-Only Guard: ON");
+        int mcpHandle = MCP_Open();
+        const char *lbl = manifest->trigger_label[0] ? manifest->trigger_label : "Manual storage scan";
+        collectAndReportStorage(fsa, mcpHandle, manifest, usbPath, "scan", lbl);
+        if (mcpHandle >= 0) {
+            MCP_Close(mcpHandle);
+        }
+        unlink(MANIFEST_PATH);
+        uiSetMode(&gUi, "COMPLETE", UI_TONE_SUCCESS);
+        uiSetTask(&gUi, "SCAN COMPLETE", "Wii U Storage Synced", stayInSyncMode ? "Resuming Keep-Awake Sync..." : "Returning to Wii U Menu...", UI_TONE_SUCCESS);
+        uiSetProgress(&gUi, 100, "100%", "All metrics sent");
+        uiPresent(&gUi);
+        if (!stayInSyncMode) {
+            uiWaitSecondsOrExit(&gUi, 2, "Menu in");
+        }
+        return 1;
     }
 
+    if (strcmp(manifest->mode, "uninstall") == 0) {
+        if (usbTarget == 0) {
+            uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+            uiSetTask(&gUi, "NO USB DRIVE", "No USB storage detected", "Refusing to uninstall without a Wii U USB drive", UI_TONE_ERROR);
+            uiClearProgress(&gUi);
+            uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "No USB drive found at /vol/storage_usb01");
+            unlink(MANIFEST_PATH);
+            uiPresent(&gUi);
+            if (!stayInSyncMode) {
+                uiWaitSecondsOrExit(&gUi, 4, "Menu in");
+            }
+            return 0;
+        }
+        int mcpHandle = MCP_Open();
+        if (mcpHandle < 0) {
+            uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+            uiSetTask(&gUi, "MCP ERROR", "MCP_Open failed", "Could not connect to Wii U package manager", UI_TONE_ERROR);
+            uiClearProgress(&gUi);
+            unlink(MANIFEST_PATH);
+            uiPresent(&gUi);
+            if (!stayInSyncMode) {
+                uiWaitSecondsOrExit(&gUi, 4, "Menu in");
+            }
+            return 0;
+        }
+        int done = runUninstallBatch(fsa, mcpHandle, manifest, usbPath, stayInSyncMode);
+        MCP_Close(mcpHandle);
+        unlink(MANIFEST_PATH);
+        return done;
+    }
+
+    /* mode=install: bind-mount SD to /vol/app_sd only during install so FTPiiU stays conflict-free when idle */
     bool sdMounted = false;
-    if (Mocha_UnlockFSClientEx(fsa) != MOCHA_RESULT_SUCCESS) {
-        drawLine("ERROR: Mocha_UnlockFSClientEx failed");
-        sleepSeconds(5);
-        FSADelClient(fsa);
-        FSAShutdown();
-        Mocha_DeInitLibrary();
-        return;
-    }
-
     if (FSAMount(fsa, SD_FSA_PATH, "/vol/app_sd", FSA_MOUNT_FLAG_BIND_MOUNT, NULL, 0) == FS_ERROR_OK) {
         sdMounted = true;
     } else if (!fsaDirExists(fsa, "/vol/app_sd")) {
-        drawLine("ERROR: Failed to bind-mount SD card to /vol/app_sd");
-        sleepSeconds(5);
-        FSADelClient(fsa);
-        FSAShutdown();
-        Mocha_DeInitLibrary();
-        return;
+        uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+        uiSetTask(&gUi, "SD CARD ERROR", "Failed to mount SD card", "Could not bind-mount SD to /vol/app_sd", UI_TONE_ERROR);
+        uiClearProgress(&gUi);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Bind-mount SD -> /vol/app_sd failed");
+        unlink(MANIFEST_PATH);
+        uiPresent(&gUi);
+        if (!stayInSyncMode) {
+            uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        }
+        return 0;
     }
 
-    Manifest manifest;
-    bool fromManifest = loadManifest(&manifest);
-    if (!fromManifest) {
-        drawLine("No auto-install manifest found.");
-        drawLine("Use the Wii U Downloader Web UI to install, uninstall, or scan storage.");
-        sleepSeconds(2);
-    } else {
-        if (manifest.server_name[0]) {
-            WHBLogPrintf("Connected server: %s", manifest.server_name);
-            WHBLogConsoleDraw();
-        }
-        /* Detect USB drive (strict USB-only target for install & uninstall). */
-        int usbTarget = 0;
-        const char *usbPath = NULL;
-        if (fsaDirExists(fsa, USB1_PATH)) {
-            usbTarget = 1;
-            usbPath = USB1_PATH;
-        } else if (fsaDirExists(fsa, USB2_PATH)) {
-            usbTarget = 2;
-            usbPath = USB2_PATH;
-        }
+    uiSetMode(&gUi, "USB INSTALL", UI_TONE_INFO);
+    uiSetFooter(&gUi, "[B] Cancel remaining after current", "USB-Only Guard: ON");
+    unlink(RESULT_PATH);
 
-        if (strcmp(manifest.mode, "scan") == 0) {
-            int mcpHandle = MCP_Open();
-            const char *lbl = manifest.trigger_label[0] ? manifest.trigger_label : "Manual storage scan";
-            collectAndReportStorage(fsa, mcpHandle, &manifest, usbPath, "scan", lbl);
-            if (mcpHandle >= 0) {
-                MCP_Close(mcpHandle);
+    int succeeded = 0;
+    int failed = 0;
+
+    if (usbTarget == 0) {
+        const char *noUsbErr = "No USB drive detected - refusing to install to internal NAND";
+        uiSetMode(&gUi, "NO USB DRIVE", UI_TONE_ERROR);
+        uiSetTask(&gUi, "USB SAFETY GUARD", "No USB drive detected", "Refusing to install to internal NAND (mlc)", UI_TONE_ERROR);
+        uiClearProgress(&gUi);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Plug in a Wii U-formatted USB drive and retry");
+        for (int i = 0; i < manifest->job_count; i++) {
+            const InstallJob *j = &manifest->jobs[i];
+            appendResultFile(j->job_id, j->folder, "failed", noUsbErr);
+            reportToServer(manifest, j->job_id, j->folder, "failed", 0, 0, 0, noUsbErr);
+        }
+        unlink(MANIFEST_PATH);
+        uiPresent(&gUi);
+        if (!stayInSyncMode) {
+            uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        }
+    } else {
+        uint64_t usbFree = getDeviceFreeBytes(fsa, usbPath);
+        uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "USB drive ready (%s) - %d title(s) queued", usbPath, manifest->job_count);
+        uiPresent(&gUi);
+
+        int mcpHandle = MCP_Open();
+        if (mcpHandle < 0) {
+            const char *mcpErr = "Failed to open MCP handle";
+            uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+            uiSetTask(&gUi, "MCP ERROR", "MCP_Open failed", "Could not initialize Wii U installer service", UI_TONE_ERROR);
+            uiClearProgress(&gUi);
+            for (int i = 0; i < manifest->job_count; i++) {
+                const InstallJob *j = &manifest->jobs[i];
+                appendResultFile(j->job_id, j->folder, "failed", mcpErr);
+                reportToServer(manifest, j->job_id, j->folder, "failed", 0, 0, usbFree, mcpErr);
             }
             unlink(MANIFEST_PATH);
-            drawLine("\nScan complete! Returning to Wii U Menu...");
-            sleepSeconds(1);
-        } else if (strcmp(manifest.mode, "uninstall") == 0) {
-            if (usbTarget == 0) {
-                drawLine("ERROR: No USB drive detected — cannot uninstall USB titles.");
-                unlink(MANIFEST_PATH);
-                sleepSeconds(4);
-            } else {
-                int mcpHandle = MCP_Open();
-                if (mcpHandle < 0) {
-                    drawLine("ERROR: MCP_Open failed");
-                    unlink(MANIFEST_PATH);
-                    sleepSeconds(4);
-                } else {
-                    runUninstallBatch(fsa, mcpHandle, &manifest, usbPath);
-                    MCP_Close(mcpHandle);
-                    unlink(MANIFEST_PATH);
-                }
+            uiPresent(&gUi);
+            if (!stayInSyncMode) {
+                uiWaitSecondsOrExit(&gUi, 5, "Menu in");
             }
         } else {
-            /* mode=install */
-            unlink(RESULT_PATH);
+            char firstInstalledName[160] = "";
 
-            if (usbTarget == 0) {
-                const char *noUsbErr = "No USB drive detected — refusing to install to internal NAND";
-                drawLine("ERROR: No USB drive detected!");
-                drawLine("Refusing to install to internal NAND.");
-                for (int i = 0; i < manifest.job_count; i++) {
-                    InstallJob *j = &manifest.jobs[i];
-                    appendResultFile(j->job_id, j->folder, "failed", noUsbErr);
-                    reportToServer(&manifest, j->job_id, j->folder, "failed", 0, 0, 0, noUsbErr);
+            for (int i = 0; i < manifest->job_count && WHBProcIsRunning(); i++) {
+                if (uiPollCancelRequested(&gUi)) {
+                    break;
                 }
-                unlink(MANIFEST_PATH);
-                sleepSeconds(5);
-            } else {
-                uint64_t usbFree = getDeviceFreeBytes(fsa, usbPath);
-                WHBLogPrintf("USB drive ready (%s, %.2f GB free)", usbPath, (double)usbFree / (1024.0 * 1024.0 * 1024.0));
-                WHBLogPrintf("Queued titles: %d (delete SD after install: %s)", manifest.job_count, manifest.delete_sd ? "yes" : "no");
-                WHBLogConsoleDraw();
 
-                int mcpHandle = MCP_Open();
-                if (mcpHandle < 0) {
-                    const char *mcpErr = "Failed to open MCP handle";
-                    drawLine("ERROR: MCP_Open failed");
-                    for (int i = 0; i < manifest.job_count; i++) {
-                        InstallJob *j = &manifest.jobs[i];
-                        appendResultFile(j->job_id, j->folder, "failed", mcpErr);
-                        reportToServer(&manifest, j->job_id, j->folder, "failed", 0, 0, usbFree, mcpErr);
-                    }
-                    unlink(MANIFEST_PATH);
-                    sleepSeconds(5);
-                } else {
-                    int succeeded = 0;
-                    int failed = 0;
-                    char firstInstalledName[160] = "";
+                const InstallJob *j = &manifest->jobs[i];
+                char mcpPath[512];
+                char posixPath[512];
+                char stepBuf[48];
+                snprintf(mcpPath, sizeof(mcpPath), "%s/%s", MCP_SD_INSTALL_ROOT, j->folder);
+                snprintf(posixPath, sizeof(posixPath), "%s/%s", SD_POSIX_INSTALL_DIR, j->folder);
+                snprintf(stepBuf, sizeof(stepBuf), "TITLE %d OF %d", i + 1, manifest->job_count);
 
-                    for (int i = 0; i < manifest.job_count && WHBProcIsRunning(); i++) {
-                        InstallJob *j = &manifest.jobs[i];
-                        char mcpPath[512];
-                        char posixPath[512];
-                        snprintf(mcpPath, sizeof(mcpPath), "%s/%s", MCP_SD_INSTALL_ROOT, j->folder);
-                        snprintf(posixPath, sizeof(posixPath), "%s/%s", SD_POSIX_INSTALL_DIR, j->folder);
+                uiSetTask(&gUi, stepBuf, j->name, "Preparing install (verifying ticket & title.tmd)...", UI_TONE_INFO);
+                uiSetIndeterminate(&gUi, "Checking WUP package on SD...");
+                uiPresent(&gUi);
 
-                        WHBLogPrintf("\n[%d/%d] %s", i + 1, manifest.job_count, j->name);
-                        WHBLogConsoleDraw();
+                uint64_t pkgSize = posixDirSize(posixPath);
+                usbFree = getDeviceFreeBytes(fsa, usbPath);
+                if (pkgSize > 0 && usbFree > 0 && usbFree < pkgSize + (32ULL * 1024 * 1024)) {
+                    char errBuf[192];
+                    snprintf(errBuf, sizeof(errBuf), "Not enough USB free space (need %.1f MB, have %.1f MB)",
+                             (double)pkgSize / (1024.0 * 1024.0), (double)usbFree / (1024.0 * 1024.0));
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    failed++;
+                    continue;
+                }
 
-                        uint64_t pkgSize = posixDirSize(posixPath);
-                        usbFree = getDeviceFreeBytes(fsa, usbPath);
-                        if (pkgSize > 0 && usbFree > 0 && usbFree < pkgSize + (32ULL * 1024 * 1024)) {
-                            char errBuf[192];
-                            snprintf(errBuf, sizeof(errBuf), "Not enough USB free space (need %.1f MB, have %.1f MB)",
-                                     (double)pkgSize / (1024.0 * 1024.0), (double)usbFree / (1024.0 * 1024.0));
-                            drawLine(errBuf);
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
+                MCPInstallTitleInfo info __attribute__((__aligned__(0x40)));
+                memset(&info, 0, sizeof(info));
 
-                        MCPInstallTitleInfo info __attribute__((__aligned__(0x40)));
-                        memset(&info, 0, sizeof(info));
-
-                        MCPError err = MCP_InstallGetInfo(mcpHandle, mcpPath, (MCPInstallInfo *)&info);
-                        if (err != 0) {
-                            char errBuf[192];
-                            const char *desc = describeMCPError((uint32_t)err);
-                            if (desc) {
-                                copyBounded(errBuf, sizeof(errBuf), desc);
-                            } else {
-                                snprintf(errBuf, sizeof(errBuf), "MCP_InstallGetInfo failed: 0x%08X", (uint32_t)err);
-                            }
-                            drawLine(errBuf);
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
-
-                        uint32_t tidHigh = ((uint32_t *)&info)[0];
-                        if (!isAllowedTitleHigh(tidHigh)) {
-                            char errBuf[160];
-                            snprintf(errBuf, sizeof(errBuf), "Refusing to auto-install non-game title type 0x%08X", tidHigh);
-                            drawLine(errBuf);
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
-
-                        err = MCP_InstallSetTargetDevice(mcpHandle, MCP_INSTALL_TARGET_USB);
-                        if (err == 0) {
-                            err = MCP_InstallSetTargetUsb(mcpHandle, usbTarget);
-                        }
-                        if (err != 0) {
-                            char errBuf[160];
-                            snprintf(errBuf, sizeof(errBuf), "Failed to select USB drive target (0x%08X)", (uint32_t)err);
-                            drawLine(errBuf);
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
-
-                        McpCallbackData cbData;
-                        glueMcpCallback(&info, &cbData);
-
-                        reportToServer(&manifest, j->job_id, j->folder, "installing", 0, pkgSize, usbFree, "");
-                        err = MCP_InstallTitleAsync(mcpHandle, mcpPath, &info);
-                        if (err != 0) {
-                            char errBuf[160];
-                            snprintf(errBuf, sizeof(errBuf), "MCP_InstallTitleAsync start failed: 0x%08X", (uint32_t)err);
-                            drawLine(errBuf);
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
-
-                        MCPInstallProgress prog __attribute__((__aligned__(0x40)));
-                        int lastPct = -1;
-                        OSTime lastReport = 0;
-
-                        while (cbData.processing) {
-                            memset(&prog, 0, sizeof(prog));
-                            if (MCP_InstallGetProgress(mcpHandle, &prog) == 0 && prog.inProgress == 1 && prog.sizeTotal > 0) {
-                                int pct = (int)((prog.sizeProgress * 100ULL) / prog.sizeTotal);
-                                if (pct > 100) pct = 100;
-                                if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
-                                    lastPct = pct;
-                                    WHBLogPrintf("  Installing to USB: %d%% (%.1f / %.1f MB)",
-                                                 pct,
-                                                 (double)prog.sizeProgress / (1024.0 * 1024.0),
-                                                 (double)prog.sizeTotal / (1024.0 * 1024.0));
-                                    WHBLogConsoleDraw();
-                                }
-                                OSTime now = OSGetSystemTime();
-                                if (lastReport == 0 || OSTicksToMilliseconds(now - lastReport) >= 1500) {
-                                    lastReport = now;
-                                    reportToServer(&manifest, j->job_id, j->folder, "installing", prog.sizeProgress, prog.sizeTotal, usbFree, "");
-                                }
-                            }
-                            WHBProcIsRunning();
-                            OSSleepTicks(OSMillisecondsToTicks(200));
-                        }
-
-                        if (cbData.err != 0) {
-                            char errBuf[220];
-                            const char *desc = describeMCPError((uint32_t)cbData.err);
-                            if (desc) {
-                                copyBounded(errBuf, sizeof(errBuf), desc);
-                            } else {
-                                snprintf(errBuf, sizeof(errBuf), "Install error 0x%08X", (uint32_t)cbData.err);
-                            }
-                            WHBLogPrintf("  FAILED: %s", errBuf);
-                            WHBLogConsoleDraw();
-                            appendResultFile(j->job_id, j->folder, "failed", errBuf);
-                            usbFree = getDeviceFreeBytes(fsa, usbPath);
-                            reportToServer(&manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
-                            failed++;
-                            continue;
-                        }
-
-                        drawLine("  Installed to USB successfully!");
-                        if (manifest.delete_sd) {
-                            drawLine("  Cleaning up SD staging folder...");
-                            removeDirRecursive(posixPath);
-                        }
-                        usbFree = getDeviceFreeBytes(fsa, usbPath);
-                        appendResultFile(j->job_id, j->folder, "installed", "");
-                        reportToServer(&manifest, j->job_id, j->folder, "installed", pkgSize, pkgSize, usbFree, "");
-                        if (!firstInstalledName[0]) {
-                            copyBounded(firstInstalledName, sizeof(firstInstalledName), j->name);
-                        }
-                        succeeded++;
-                    }
-
-                    /* Always push updated USB/SD storage snapshot + USB inventory to server! */
-                    char summary[160];
-                    if (succeeded == 1 && firstInstalledName[0]) {
-                        snprintf(summary, sizeof(summary), "Installed %s", firstInstalledName);
-                    } else if (succeeded > 1) {
-                        snprintf(summary, sizeof(summary), "Installed %d titles", succeeded);
+                MCPError err = MCP_InstallGetInfo(mcpHandle, mcpPath, (MCPInstallInfo *)&info);
+                if (err != 0) {
+                    char errBuf[192];
+                    const char *desc = describeMCPError((uint32_t)err);
+                    if (desc) {
+                        copyBounded(errBuf, sizeof(errBuf), desc);
                     } else {
-                        copyBounded(summary, sizeof(summary), "Post-install storage check");
+                        snprintf(errBuf, sizeof(errBuf), "MCP_InstallGetInfo failed: 0x%08X", (uint32_t)err);
                     }
-                    collectAndReportStorage(fsa, mcpHandle, &manifest, usbPath, "install", summary);
-
-                    MCP_Close(mcpHandle);
-                    unlink(MANIFEST_PATH);
-
-                    WHBLogPrintf("\nDone! Installed: %d, Failed: %d. Returning to Wii U Menu...", succeeded, failed);
-                    WHBLogConsoleDraw();
-                    sleepSeconds(failed > 0 ? 5 : 2);
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    failed++;
+                    continue;
                 }
+
+                uint32_t tidHigh = ((uint32_t *)&info)[0];
+                if (!isAllowedTitleHigh(tidHigh)) {
+                    char errBuf[160];
+                    snprintf(errBuf, sizeof(errBuf), "Refusing to auto-install non-game title type 0x%08X", tidHigh);
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    failed++;
+                    continue;
+                }
+
+                err = MCP_InstallSetTargetDevice(mcpHandle, MCP_INSTALL_TARGET_USB);
+                if (err == 0) {
+                    err = MCP_InstallSetTargetUsb(mcpHandle, usbTarget);
+                }
+                if (err != 0) {
+                    char errBuf[160];
+                    snprintf(errBuf, sizeof(errBuf), "Failed to select USB drive target (0x%08X)", (uint32_t)err);
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    failed++;
+                    continue;
+                }
+
+                McpCallbackData cbData;
+                glueMcpCallback(&info, &cbData);
+
+                char pkgHuman[32];
+                formatHumanBytes(pkgSize, pkgHuman, sizeof(pkgHuman));
+                uiSetTask(&gUi, stepBuf, j->name, "Installing to USB storage...", UI_TONE_INFO);
+                uiSetProgress(&gUi, 0, "0%", pkgHuman);
+                uiPresent(&gUi);
+
+                reportToServer(manifest, j->job_id, j->folder, "installing", 0, pkgSize, usbFree, "");
+                err = MCP_InstallTitleAsync(mcpHandle, mcpPath, &info);
+                if (err != 0) {
+                    char errBuf[160];
+                    snprintf(errBuf, sizeof(errBuf), "MCP_InstallTitleAsync start failed: 0x%08X", (uint32_t)err);
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    failed++;
+                    continue;
+                }
+
+                MCPInstallProgress prog __attribute__((__aligned__(0x40)));
+                OSTime startTime = OSGetSystemTime();
+                OSTime lastReport = 0;
+                OSTime lastDraw = 0;
+                int lastPct = -1;
+
+                while (cbData.processing) {
+                    uiPollCancelRequested(&gUi);
+
+                    OSTime now = OSGetSystemTime();
+                    memset(&prog, 0, sizeof(prog));
+                    if (MCP_InstallGetProgress(mcpHandle, &prog) == 0 && prog.inProgress == 1 && prog.sizeTotal > 0) {
+                        int pct = (int)((prog.sizeProgress * 100ULL) / prog.sizeTotal);
+                        if (pct > 100) pct = 100;
+
+                        if (pct != lastPct || OSTicksToMilliseconds(now - lastDraw) >= 250) {
+                            lastPct = pct;
+                            lastDraw = now;
+                            char doneStr[24], totStr[24], pctStr[16], rightStr[64];
+                            formatHumanBytes(prog.sizeProgress, doneStr, sizeof(doneStr));
+                            formatHumanBytes(prog.sizeTotal, totStr, sizeof(totStr));
+                            snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
+
+                            uint64_t elapsedMs = (uint64_t)OSTicksToMilliseconds(now - startTime);
+                            if (elapsedMs >= 1000 && prog.sizeProgress > 0) {
+                                double mbps = ((double)prog.sizeProgress / (1024.0 * 1024.0)) / ((double)elapsedMs / 1000.0);
+                                snprintf(rightStr, sizeof(rightStr), "%s / %s  (%.1f MB/s)", doneStr, totStr, mbps);
+                            } else {
+                                snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
+                            }
+                            uiSetProgress(&gUi, pct, pctStr, rightStr);
+                            uiPresent(&gUi);
+                        }
+
+                        if (lastReport == 0 || OSTicksToMilliseconds(now - lastReport) >= 1500) {
+                            lastReport = now;
+                            reportToServer(manifest, j->job_id, j->folder, "installing", prog.sizeProgress, prog.sizeTotal, usbFree, "");
+                        }
+                    } else if (OSTicksToMilliseconds(now - lastDraw) >= 250) {
+                        lastDraw = now;
+                        uiSetIndeterminate(&gUi, "Installing via CafeOS MCP...");
+                        uiPresent(&gUi);
+                    }
+                    OSSleepTicks(OSMillisecondsToTicks(150));
+                }
+
+                if (cbData.err != 0) {
+                    char errBuf[220];
+                    const char *desc = describeMCPError((uint32_t)cbData.err);
+                    if (desc) {
+                        copyBounded(errBuf, sizeof(errBuf), desc);
+                    } else {
+                        snprintf(errBuf, sizeof(errBuf), "Install error 0x%08X", (uint32_t)cbData.err);
+                    }
+                    uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s: %s", j->name, errBuf);
+                    appendResultFile(j->job_id, j->folder, "failed", errBuf);
+                    usbFree = getDeviceFreeBytes(fsa, usbPath);
+                    refreshStorageCards(fsa, usbPath, -1);
+                    reportToServer(manifest, j->job_id, j->folder, "failed", 0, pkgSize, usbFree, errBuf);
+                    uiPresent(&gUi);
+                    failed++;
+                    continue;
+                }
+
+                uiSetProgress(&gUi, 100, "100%", "Install verified on USB!");
+                uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Installed %s to USB", j->name);
+                if (manifest->delete_sd) {
+                    uiSetTask(&gUi, stepBuf, j->name, "Cleaning staged SD folder...", UI_TONE_INFO);
+                    uiPresent(&gUi);
+                    removeDirRecursive(posixPath);
+                }
+                usbFree = getDeviceFreeBytes(fsa, usbPath);
+                refreshStorageCards(fsa, usbPath, -1);
+                appendResultFile(j->job_id, j->folder, "installed", "");
+                reportToServer(manifest, j->job_id, j->folder, "installed", pkgSize, pkgSize, usbFree, "");
+                if (!firstInstalledName[0]) {
+                    copyBounded(firstInstalledName, sizeof(firstInstalledName), j->name);
+                }
+                succeeded++;
+                uiPresent(&gUi);
+            }
+
+            char summary[160];
+            if (succeeded == 1 && firstInstalledName[0]) {
+                snprintf(summary, sizeof(summary), "Installed %s", firstInstalledName);
+            } else if (succeeded > 1) {
+                snprintf(summary, sizeof(summary), "Installed %d titles", succeeded);
+            } else {
+                copyBounded(summary, sizeof(summary), "Post-install storage check");
+            }
+            collectAndReportStorage(fsa, mcpHandle, manifest, usbPath, "install", summary);
+
+            MCP_Close(mcpHandle);
+            unlink(MANIFEST_PATH);
+
+            char doneStatus[96];
+            if (gUi.cancel_requested) {
+                snprintf(doneStatus, sizeof(doneStatus), "Stopped early - Installed: %d  |  Failed: %d", succeeded, failed);
+            } else {
+                snprintf(doneStatus, sizeof(doneStatus), "Installed: %d  |  Failed: %d", succeeded, failed);
+            }
+            uiSetMode(&gUi, failed > 0 ? "FINISHED" : "COMPLETE", failed > 0 ? UI_TONE_WARN : UI_TONE_SUCCESS);
+            uiSetTask(&gUi, "SESSION COMPLETE", "USB Installation Complete", doneStatus, failed > 0 ? UI_TONE_WARN : UI_TONE_SUCCESS);
+            uiSetProgress(&gUi, 100, "100%", stayInSyncMode ? "Back to Keep-Awake Sync" : "Returning to Wii U Menu");
+            gUi.cancel_requested = false;
+            uiPresent(&gUi);
+            if (!stayInSyncMode) {
+                uiWaitSecondsOrExit(&gUi, failed > 0 ? 5 : 2, "Menu in");
             }
         }
     }
@@ -1040,6 +1141,242 @@ static void runInstallSession() {
     if (sdMounted) {
         FSAUnmount(fsa, "/vol/app_sd", FSA_UNMOUNT_FLAG_BIND_MOUNT);
     }
+    return succeeded;
+}
+
+static void renderKeepAwakeScreen(
+    uint64_t elapsedSecs,
+    int sessionCompleted,
+    bool autoExitAfterQueue,
+    bool receivingFTP,
+    uint64_t quietSecs
+) {
+    unsigned int hrs = (unsigned int)(elapsedSecs / 3600ULL);
+    unsigned int mins = (unsigned int)((elapsedSecs % 3600ULL) / 60ULL);
+    unsigned int secs = (unsigned int)(elapsedSecs % 60ULL);
+
+    char stepBuf[48];
+    if (sessionCompleted > 0) {
+        snprintf(stepBuf, sizeof(stepBuf), "KEEP-AWAKE SYNC  |  %d INSTALLED", sessionCompleted);
+    } else {
+        snprintf(stepBuf, sizeof(stepBuf), "KEEP-AWAKE SYNC  |  AWAKE %02u:%02u:%02u", hrs, mins, secs);
+    }
+
+    char statusBuf[144];
+    if (receivingFTP) {
+        snprintf(statusBuf, sizeof(statusBuf), "Receiving FTP upload on SD... (Auto Power-Down paused)");
+    } else if (autoExitAfterQueue && sessionCompleted > 0) {
+        int rem = AUTO_EXIT_QUIET_SECS - (int)quietSecs;
+        if (rem < 0) rem = 0;
+        snprintf(statusBuf, sizeof(statusBuf), "Waiting for next title - auto-return to Menu in %dm %02ds", rem / 60, rem % 60);
+    } else {
+        snprintf(statusBuf, sizeof(statusBuf), "Console awake & FTP active - queue games from Web UI");
+    }
+
+    char tipBuf[64];
+    snprintf(
+        tipBuf, sizeof(tipBuf),
+        "[Y] Screen Off  |  [X] Auto-Exit: %s  |  Awake %02u:%02u",
+        autoExitAfterQueue ? "ON" : "OFF",
+        hrs, mins
+    );
+
+    uiSetMode(&gUi, "SYNC AWAKE", UI_TONE_SUCCESS);
+    uiSetTask(&gUi, stepBuf, "Keep-Awake Sync Mode", statusBuf, receivingFTP ? UI_TONE_INFO : UI_TONE_SUCCESS);
+    uiClearProgress(&gUi);
+    copyBounded(gUi.progress_right, sizeof(gUi.progress_right), tipBuf);
+    uiSetFooter(&gUi, "[B / HOME] Exit to Wii U Menu", "Auto Power-Down: PAUSED");
+    uiPresent(&gUi);
+}
+
+static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int usbTarget) {
+    writeSyncAwakeMarker(true);
+    uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Auto Power-Down paused (System Settings untouched)");
+    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "FTPiiU active - press [Y] for GamePad screen standby");
+
+    OSTime startTime = OSGetSystemTime();
+    OSTime lastManifestCheck = 0;
+    OSTime lastStorageCheck = 0;
+    OSTime lastDraw = 0;
+    OSTime lastActivityTime = startTime;
+
+    uint64_t lastSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+    bool receivingFTP = false;
+    bool autoExitAfterQueue = true;
+    bool screenStandby = false;
+    int sessionCompleted = 0;
+
+    renderKeepAwakeScreen(0, 0, autoExitAfterQueue, false, 0);
+
+    while (WHBProcIsRunning()) {
+        uint32_t btns = uiPollButtons();
+        if (btns != 0) {
+            if (screenStandby) {
+                /* First button press wakes the GamePad screen cleanly without triggering exit */
+                uiSetGamePadStandby(false);
+                screenStandby = false;
+                uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen awake");
+                renderKeepAwakeScreen(
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                    sessionCompleted, autoExitAfterQueue, receivingFTP,
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - lastActivityTime)
+                );
+                OSSleepTicks(OSMillisecondsToTicks(200));
+                continue;
+            }
+            if (btns & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+                uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Restoring Auto Power-Down and returning to Menu...");
+                uiPresent(&gUi);
+                break;
+            }
+            if (btns & VPAD_BUTTON_Y) {
+                screenStandby = true;
+                uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen standby ON (press any button to wake)");
+                renderKeepAwakeScreen(
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                    sessionCompleted, autoExitAfterQueue, receivingFTP,
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - lastActivityTime)
+                );
+                OSSleepTicks(OSMillisecondsToTicks(250));
+                uiSetGamePadStandby(true);
+                continue;
+            }
+            if (btns & VPAD_BUTTON_X) {
+                autoExitAfterQueue = !autoExitAfterQueue;
+                lastActivityTime = OSGetSystemTime();
+                uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Auto-exit after queue finishes: %s", autoExitAfterQueue ? "ON" : "OFF");
+                renderKeepAwakeScreen(
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                    sessionCompleted, autoExitAfterQueue, receivingFTP, 0
+                );
+            }
+        }
+
+        OSTime now = OSGetSystemTime();
+
+        /* Check every 1.5s for a complete manifest (#END) dropped by wiiu-ftp-worker */
+        if (OSTicksToMilliseconds(now - lastManifestCheck) >= 1500) {
+            lastManifestCheck = now;
+            Manifest m;
+            if (loadManifest(&m, true)) {
+                int done = executeManifest(fsa, usbPath, usbTarget, &m, true);
+                if (done > 0) {
+                    sessionCompleted += done;
+                }
+                lastActivityTime = OSGetSystemTime();
+                lastSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+                receivingFTP = false;
+                refreshStorageCards(fsa, usbPath, -1);
+                renderKeepAwakeScreen(
+                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                    sessionCompleted, autoExitAfterQueue, false, 0
+                );
+                continue;
+            }
+        }
+
+        /* Refresh USB/SD storage bars every 8s and detect active FTP writes */
+        if (OSTicksToMilliseconds(now - lastStorageCheck) >= 8000) {
+            lastStorageCheck = now;
+            uint64_t curSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+            if (curSdFree != lastSdFree) {
+                receivingFTP = true;
+                lastActivityTime = now;
+                lastSdFree = curSdFree;
+            } else if (OSTicksToSeconds(now - lastActivityTime) >= 20) {
+                receivingFTP = false;
+            }
+            refreshStorageCards(fsa, usbPath, -1);
+        }
+
+        uint64_t quietSecs = (uint64_t)OSTicksToSeconds(now - lastActivityTime);
+        if (autoExitAfterQueue && sessionCompleted > 0 && !receivingFTP && quietSecs >= AUTO_EXIT_QUIET_SECS) {
+            if (screenStandby) {
+                uiSetGamePadStandby(false);
+                screenStandby = false;
+            }
+            uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Queue complete & idle - returning to Menu for normal power saving");
+            uiPresent(&gUi);
+            OSSleepTicks(OSMillisecondsToTicks(1200));
+            break;
+        }
+
+        if (!screenStandby && OSTicksToMilliseconds(now - lastDraw) >= 1000) {
+            lastDraw = now;
+            renderKeepAwakeScreen(
+                (uint64_t)OSTicksToSeconds(now - startTime),
+                sessionCompleted, autoExitAfterQueue, receivingFTP, quietSecs
+            );
+        }
+
+        OSSleepTicks(OSMillisecondsToTicks(100));
+    }
+
+    if (screenStandby) {
+        uiSetGamePadStandby(false);
+    }
+    writeSyncAwakeMarker(false);
+}
+
+static void runSession() {
+    if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) {
+        uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+        uiSetTask(&gUi, "AROMA REQUIRED", "Mocha initialization failed", "Confirm Aroma CFW & libmocha are active", UI_TONE_ERROR);
+        uiClearProgress(&gUi);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Mocha_InitLibrary failed");
+        uiPresent(&gUi);
+        uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        return;
+    }
+
+    FSAInit();
+    FSAClientHandle fsa = FSAAddClient(NULL);
+    if (fsa < 0) {
+        uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+        uiSetTask(&gUi, "STORAGE ERROR", "FSA client initialization failed", "Could not initialize Wii U filesystem client", UI_TONE_ERROR);
+        uiClearProgress(&gUi);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "FSAAddClient failed");
+        uiPresent(&gUi);
+        uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        FSAShutdown();
+        Mocha_DeInitLibrary();
+        return;
+    }
+
+    if (Mocha_UnlockFSClientEx(fsa) != MOCHA_RESULT_SUCCESS) {
+        uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
+        uiSetTask(&gUi, "PERMISSION ERROR", "Could not unlock FSA client", "Mocha_UnlockFSClientEx failed", UI_TONE_ERROR);
+        uiClearProgress(&gUi);
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Mocha_UnlockFSClientEx failed");
+        uiPresent(&gUi);
+        uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        FSADelClient(fsa);
+        FSAShutdown();
+        Mocha_DeInitLibrary();
+        return;
+    }
+
+    int usbTarget = 0;
+    const char *usbPath = NULL;
+    if (fsaDirExists(fsa, USB1_PATH)) {
+        usbTarget = 1;
+        usbPath = USB1_PATH;
+    } else if (fsaDirExists(fsa, USB2_PATH)) {
+        usbTarget = 2;
+        usbPath = USB2_PATH;
+    }
+    refreshStorageCards(fsa, usbPath, -1);
+
+    Manifest manifest;
+    if (loadManifest(&manifest, false)) {
+        /* Launched remotely over wiiload with a queued manifest: execute & return to Menu */
+        writeSyncAwakeMarker(false);
+        executeManifest(fsa, usbPath, usbTarget, &manifest, false);
+    } else {
+        /* Launched manually from Wii U Home Menu: enter Keep-Awake Sync Mode */
+        runKeepAwakeSyncLoop(fsa, usbPath, usbTarget);
+    }
+
     FSADelClient(fsa);
     FSAShutdown();
     Mocha_DeInitLibrary();
@@ -1058,12 +1395,9 @@ int main(int argc, char **argv) {
     (void)argv;
 
     WHBProcInit();
-    WHBLogConsoleSetColor(0x161B26FF);
-    WHBLogConsoleInit();
-
-    drawLine("============================================");
-    drawLine("     Wii U Auto-Installer & Storage Mgr");
-    drawLine("============================================");
+    uiInit();
+    uiStateReset(&gUi);
+    uiPresent(&gUi);
 
     uint32_t wasAPDEnabled = 0;
     IMIsAPDEnabled(&wasAPDEnabled);
@@ -1071,7 +1405,7 @@ int main(int argc, char **argv) {
         IMDisableAPD();
     }
 
-    runInstallSession();
+    runSession();
 
     if (wasAPDEnabled) {
         IMEnableAPD();
@@ -1084,7 +1418,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    WHBLogConsoleFree();
+    uiShutdown();
     WHBProcShutdown();
     return 0;
 }

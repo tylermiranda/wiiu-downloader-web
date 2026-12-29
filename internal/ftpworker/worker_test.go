@@ -1171,3 +1171,77 @@ func TestFTPWorkerSDBackpressureStaleInstallRecoveryAnd450Retry(t *testing.T) {
 		t.Fatalf("expected SD free-space safety floor (10 GiB) to pause 4 GiB upload on 12 GiB free SD, got status=%s", gotBig.Status)
 	}
 }
+
+func TestKeepAwakeSyncModeDispatchesWithoutWiiload(t *testing.T) {
+	tmp := t.TempDir()
+	sdRoot := filepath.Join(tmp, "wiiu_sd")
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/external01/install/Mario Kart 8 [000500001010EC00]"), 0o755)
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/external01/wiiu/apps"), 0o755)
+	markerPath := filepath.Join(sdRoot, "fs/vol/external01/wiiu/apps/.wiiu-sync-awake")
+	_ = os.WriteFile(markerPath, []byte("sync_awake=1\n"), 0o644)
+
+	srv := startMiniFTP(t, sdRoot)
+	host, port := srv.Addr()
+
+	st, err := store.Open(filepath.Join(tmp, "wiiu.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := store.DefaultSettings()
+	cfg.FTPHost = host
+	cfg.FTPPort = port
+	cfg.AutoInstallEnabled = true
+	cfg.AutoInstallOnlyOnMenu = true
+	cfg.AutoInstallMenuIdleSec = 30
+	_ = st.SaveSettings(cfg)
+
+	job, err := st.EnqueueFTPJob(store.EnqueueFTPInput{
+		DownloadJobID: 1,
+		TitleID:       "000500001010EC00",
+		TitleName:     "Mario Kart 8",
+		LocalPath:     filepath.Join(tmp, "dl"),
+		RemoteFolder:  "Mario Kart 8 [000500001010EC00]",
+		FilesTotal:    1,
+		BytesTotal:    1024,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueFTPJob: %v", err)
+	}
+	_ = st.CompleteFTPJob(job.ID, 1, 1024, true)
+
+	wiiloadCalls := 0
+	w := New(st, tmp)
+	w.sendWiiloadFn = func(ctx context.Context, h string, p int, payload []byte) error {
+		wiiloadCalls++
+		return nil
+	}
+
+	// 1. In Keep-Awake Sync Mode (no Men.pack, .wiiu-sync-awake present), worker writes manifest
+	// ending with #END and dispatches immediately WITHOUT calling wiiload.
+	if launched := w.maybeTriggerUSBInstall(context.Background(), cfg); !launched {
+		t.Fatalf("expected Keep-Awake Sync Mode to dispatch pending USB install immediately")
+	}
+	if wiiloadCalls != 0 {
+		t.Fatalf("expected 0 wiiload calls in Keep-Awake Sync Mode, got %d", wiiloadCalls)
+	}
+	raw, err := os.ReadFile(filepath.Join(sdRoot, "fs/vol/external01/install/.wiiu-autoinstall.cfg"))
+	if err != nil {
+		t.Fatalf("expected .wiiu-autoinstall.cfg on SD: %v", err)
+	}
+	if !strings.Contains(string(raw), "#END") {
+		t.Fatalf("expected #END sentinel in manifest, got:\n%s", string(raw))
+	}
+
+	// 2. When Wii U returns to Home Menu (Men.pack mounted), detectCapabilities cleans up stale marker.
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/content/Common/Package"), 0o755)
+	_ = os.WriteFile(filepath.Join(sdRoot, "fs/vol/content/Common/Package/Men.pack"), []byte("MENU"), 0o644)
+	probe := w.Probe(context.Background(), "probe-cleanup", cfg)
+	if !probe.Success || !probe.OnWiiUMenu {
+		t.Fatalf("expected Probe on Wii U Menu to succeed, got %+v", probe)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale .wiiu-sync-awake marker deleted once back on Wii U Menu, err=%v", err)
+	}
+}

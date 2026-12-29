@@ -33,6 +33,7 @@ const (
 	wiiloadPluginPath        = "/fs/vol/external01/wiiu/environments/aroma/plugins/wiiload.wps"
 	autoInstallerAppPath     = "/fs/vol/external01/wiiu/apps/WiiUAutoInstaller.wuhb"
 	legacyAutoInstallerPath  = "/fs/vol/external01/wiiu/apps/TowerAutoInstaller.wuhb"
+	syncAwakeMarkerPath      = "/fs/vol/external01/wiiu/apps/.wiiu-sync-awake"
 	wiiUMenuPackageDir       = "/fs/vol/content/Common/Package"
 	wiiUMenuMarkerFile       = "Men.pack"
 	manifestFilename         = ".wiiu-autoinstall.cfg"
@@ -356,7 +357,7 @@ func (w *Worker) dialFTPWithTracker(ctx context.Context, cfg store.Settings, tra
 	return conn, nil
 }
 
-func (w *Worker) detectCapabilities(conn *ftp.ServerConn) (wiiloadInstalled bool, autoInstallerInstalled bool, autoInstallerUpToDate bool, onWiiUMenu bool) {
+func (w *Worker) detectCapabilities(conn *ftp.ServerConn) (wiiloadInstalled bool, autoInstallerInstalled bool, autoInstallerUpToDate bool, onWiiUMenu bool, syncAwakeActive bool) {
 	wiiloadInstalled = fileExists(conn, wiiloadPluginPath)
 	if sz, err := conn.FileSize(autoInstallerAppPath); err == nil && sz > 0 {
 		autoInstallerInstalled = true
@@ -364,14 +365,19 @@ func (w *Worker) detectCapabilities(conn *ftp.ServerConn) (wiiloadInstalled bool
 	}
 	onWiiUMenu = checkOnWiiUMenu(conn)
 	if onWiiUMenu {
+		// Clean up any stale Keep-Awake Sync marker left behind by a hard power-off.
+		if fileExists(conn, syncAwakeMarkerPath) {
+			_ = deleteFile(conn, syncAwakeMarkerPath)
+		}
 		if w.menuIdleSince.IsZero() {
 			w.menuIdleSince = w.now()
 		}
 	} else {
 		w.menuIdleSince = time.Time{}
+		syncAwakeActive = fileExists(conn, syncAwakeMarkerPath)
 	}
-	_ = w.store.UpdateWorkerCapabilities(wiiloadInstalled, autoInstallerInstalled, autoInstallerUpToDate, onWiiUMenu)
-	return wiiloadInstalled, autoInstallerInstalled, autoInstallerUpToDate, onWiiUMenu
+	_ = w.store.UpdateWorkerCapabilities(wiiloadInstalled, autoInstallerInstalled, autoInstallerUpToDate, onWiiUMenu || syncAwakeActive)
+	return wiiloadInstalled, autoInstallerInstalled, autoInstallerUpToDate, onWiiUMenu, syncAwakeActive
 }
 
 // checkOnWiiUMenu checks whether the active Wii U title's content mount contains
@@ -533,11 +539,11 @@ func (w *Worker) Probe(ctx context.Context, reqID string, cfg store.Settings) st
 	defer conn.Quit()
 	res.LatencyMS = time.Since(start).Milliseconds()
 
-	wiiloadOK, autoInstOK, autoUpToDate, onMenu := w.detectCapabilities(conn)
+	wiiloadOK, autoInstOK, autoUpToDate, onMenu, syncAwake := w.detectCapabilities(conn)
 	res.WiiloadInstalled = wiiloadOK
 	res.AutoInstallerInstalled = autoInstOK
 	res.AutoInstallerUpToDate = autoUpToDate
-	res.OnWiiUMenu = onMenu
+	res.OnWiiUMenu = onMenu || syncAwake
 	remoteBase := effectiveRemoteBase(cfg)
 	w.reconcileResultFile(conn, remoteBase)
 	w.scanStagedFolders(conn, remoteBase)
@@ -551,7 +557,9 @@ func (w *Worker) Probe(ctx context.Context, reqID string, cfg store.Settings) st
 
 	extra := ""
 	if wiiloadOK && autoUpToDate {
-		if onMenu {
+		if syncAwake {
+			extra = " · Keep-Awake Sync Mode active"
+		} else if onMenu {
 			extra = " · wiiload.wps & WiiUAutoInstaller ready (on Wii U Menu)"
 		} else {
 			extra = " · wiiload.wps & WiiUAutoInstaller ready"
@@ -688,7 +696,7 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 	}
 
 	remoteBase := effectiveRemoteBase(cfg)
-	wiiloadOK, _, _, onMenu := w.detectCapabilities(conn)
+	wiiloadOK, _, _, onMenu, syncAwake := w.detectCapabilities(conn)
 	w.reconcileResultFile(conn, remoteBase)
 	snap := w.scanStagedFolders(conn, remoteBase)
 
@@ -716,14 +724,14 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 
 	case "install_sd_folders":
 		w.installStalledUntil = time.Time{}
-		if !wiiloadOK {
+		if !syncAwake && !wiiloadOK {
 			_ = conn.Quit()
 			res.Message = "wiiload.wps is not installed on your Wii U yet — install it from Settings first."
 			return res, false
 		}
-		if cfg.AutoInstallOnlyOnMenu && !onMenu {
+		if cfg.AutoInstallOnlyOnMenu && !onMenu && !syncAwake {
 			_ = conn.Quit()
-			res.Message = "Your Wii U is not on the Wii U Home Menu. Return to the Home Menu, then tap Install to USB again."
+			res.Message = "Your Wii U is not on the Wii U Home Menu or Keep-Awake Sync Mode. Return to the Home Menu, then tap Install to USB again."
 			return res, false
 		}
 
@@ -810,6 +818,7 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 			safeTitle := strings.NewReplacer("|", " ", "\n", " ", "\r", " ").Replace(titleName)
 			fmt.Fprintf(&mb, "job=%d|%s|%s\n", jid, folder, safeTitle)
 		}
+		mb.WriteString("#END\n")
 
 		manifestRemote := remoteBase + "/" + manifestFilename
 		if err := conn.Stor(manifestRemote, strings.NewReader(mb.String())); err != nil {
@@ -820,10 +829,14 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 		_ = conn.Quit()
 		time.Sleep(250 * time.Millisecond)
 
-		log.Printf("[ftp-worker] direct SD install via wiiload (%s:%d) for %d folder(s)", cfg.FTPHost, cfg.WiiloadPort, len(targets))
-		if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
-			res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
-			return res, false
+		if syncAwake {
+			log.Printf("[ftp-worker] dispatched direct SD install to Keep-Awake Sync Mode for %d folder(s)", len(targets))
+		} else {
+			log.Printf("[ftp-worker] direct SD install via wiiload (%s:%d) for %d folder(s)", cfg.FTPHost, cfg.WiiloadPort, len(targets))
+			if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
+				res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
+				return res, false
+			}
 		}
 
 		for _, fj := range matchedJobs {
@@ -890,14 +903,14 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 		return res, false
 
 	case "scan_storage":
-		if !wiiloadOK {
+		if !syncAwake && !wiiloadOK {
 			_ = conn.Quit()
 			res.Message = "wiiload.wps is not installed on your Wii U yet — install it from Settings first."
 			return res, false
 		}
-		if cfg.AutoInstallOnlyOnMenu && !onMenu {
+		if cfg.AutoInstallOnlyOnMenu && !onMenu && !syncAwake {
 			_ = conn.Quit()
-			res.Message = "Your Wii U is not on the Wii U Home Menu. Return to the Home Menu, then tap Scan Storage again."
+			res.Message = "Your Wii U is not on the Wii U Home Menu or Keep-Awake Sync Mode. Return to the Home Menu, then tap Scan Storage again."
 			return res, false
 		}
 		cbHost, cbPort := parseCallbackURL(cfg.CallbackURL)
@@ -915,6 +928,7 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 			fmt.Fprintf(&mb, "callback_host=%s\n", cbHost)
 			fmt.Fprintf(&mb, "callback_port=%d\n", cbPort)
 		}
+		mb.WriteString("#END\n")
 		manifestRemote := remoteBase + "/" + manifestFilename
 		if err := ensureRemoteDir(conn, remoteBase); err != nil {
 			_ = conn.Quit()
@@ -929,25 +943,33 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 		_ = conn.Quit()
 		time.Sleep(250 * time.Millisecond)
 
-		log.Printf("[ftp-worker] launching Wii U storage scan via wiiload (%s:%d)", cfg.FTPHost, cfg.WiiloadPort)
-		if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
-			res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
-			return res, false
+		if syncAwake {
+			log.Printf("[ftp-worker] dispatched Wii U storage scan to Keep-Awake Sync Mode")
+		} else {
+			log.Printf("[ftp-worker] launching Wii U storage scan via wiiload (%s:%d)", cfg.FTPHost, cfg.WiiloadPort)
+			if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
+				res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
+				return res, false
+			}
 		}
 		_ = w.store.UpdateWorkerHeartbeat(true, 0, "Scanning Wii U USB & SD storage...", true)
 		res.Success = true
-		res.Message = "Scanning Wii U USB & SD storage (~5s) — your console will return to the Wii U Menu automatically."
+		if syncAwake {
+			res.Message = "Scanning Wii U USB & SD storage (~5s) inside Keep-Awake Sync Mode..."
+		} else {
+			res.Message = "Scanning Wii U USB & SD storage (~5s) — your console will return to the Wii U Menu automatically."
+		}
 		return res, true
 
 	case "uninstall_usb_titles":
-		if !wiiloadOK {
+		if !syncAwake && !wiiloadOK {
 			_ = conn.Quit()
 			res.Message = "wiiload.wps is not installed on your Wii U yet — install it from Settings first."
 			return res, false
 		}
-		if cfg.AutoInstallOnlyOnMenu && !onMenu {
+		if cfg.AutoInstallOnlyOnMenu && !onMenu && !syncAwake {
 			_ = conn.Quit()
-			res.Message = "Your Wii U is not on the Wii U Home Menu. Return to the Home Menu, then try uninstalling again."
+			res.Message = "Your Wii U is not on the Wii U Home Menu or Keep-Awake Sync Mode. Return to the Home Menu, then try uninstalling again."
 			return res, false
 		}
 		var valid []store.UninstallTarget
@@ -992,6 +1014,7 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 			safeName := strings.NewReplacer("|", " ", "\n", " ", "\r", " ").Replace(name)
 			fmt.Fprintf(&mb, "uninstall=%s|%s|%s\n", u.TitleID, u.Path, safeName)
 		}
+		mb.WriteString("#END\n")
 		manifestRemote := remoteBase + "/" + manifestFilename
 		if err := ensureRemoteDir(conn, remoteBase); err != nil {
 			_ = conn.Quit()
@@ -1006,10 +1029,14 @@ func (w *Worker) HandleSDAction(ctx context.Context, reqID string, payload store
 		_ = conn.Quit()
 		time.Sleep(250 * time.Millisecond)
 
-		log.Printf("[ftp-worker] launching USB uninstall via wiiload (%s:%d) for %d title(s)", cfg.FTPHost, cfg.WiiloadPort, len(valid))
-		if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
-			res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
-			return res, false
+		if syncAwake {
+			log.Printf("[ftp-worker] dispatched USB uninstall to Keep-Awake Sync Mode for %d title(s)", len(valid))
+		} else {
+			log.Printf("[ftp-worker] launching USB uninstall via wiiload (%s:%d) for %d title(s)", cfg.FTPHost, cfg.WiiloadPort, len(valid))
+			if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
+				res.Message = fmt.Sprintf("Could not reach wiiload on port %d: %v", cfg.WiiloadPort, err)
+				return res, false
+			}
 		}
 		_ = w.store.UpdateWorkerHeartbeat(true, 0, fmt.Sprintf("Uninstalling %d title(s) from Wii U USB...", len(valid)), true)
 		res.Success = true
@@ -1139,7 +1166,7 @@ func (w *Worker) maybeTriggerUSBInstall(ctx context.Context, cfg store.Settings)
 	}
 
 	remoteBase := effectiveRemoteBase(cfg)
-	wiiloadOK, _, _, onMenu := w.detectCapabilities(conn)
+	wiiloadOK, _, _, onMenu, syncAwake := w.detectCapabilities(conn)
 	w.reconcileResultFile(conn, remoteBase)
 	w.scanStagedFolders(conn, remoteBase)
 
@@ -1150,13 +1177,13 @@ func (w *Worker) maybeTriggerUSBInstall(ctx context.Context, cfg store.Settings)
 		return false
 	}
 
-	if !wiiloadOK {
+	if !syncAwake && !wiiloadOK {
 		_ = conn.Quit()
 		_ = w.store.UpdateWorkerHeartbeat(true, 0, "FTP synced — install wiiload.wps in Settings to auto-install to USB", true)
 		return false
 	}
 
-	if cfg.AutoInstallOnlyOnMenu && !onMenu {
+	if cfg.AutoInstallOnlyOnMenu && !onMenu && !syncAwake {
 		_ = conn.Quit()
 		newlyWaiting := 0
 		for _, j := range jobs {
@@ -1180,7 +1207,8 @@ func (w *Worker) maybeTriggerUSBInstall(ctx context.Context, cfg store.Settings)
 
 	// Menu idle dwell guard: require the console to stay continuously on the Wii U Home Menu
 	// for AutoInstallMenuIdleSec so brief game-switching never hijacks the console!
-	if cfg.AutoInstallOnlyOnMenu && cfg.AutoInstallMenuIdleSec > 0 {
+	// Bypassed in Keep-Awake Sync Mode since the user explicitly opened WiiUAutoInstaller for syncing.
+	if !syncAwake && cfg.AutoInstallOnlyOnMenu && cfg.AutoInstallMenuIdleSec > 0 {
 		required := time.Duration(cfg.AutoInstallMenuIdleSec) * time.Second
 		elapsed := w.now().Sub(w.menuIdleSince)
 		if w.menuIdleSince.IsZero() || elapsed < required {
@@ -1233,6 +1261,7 @@ func (w *Worker) maybeTriggerUSBInstall(ctx context.Context, cfg store.Settings)
 		_ = conn.Quit()
 		return false
 	}
+	mb.WriteString("#END\n")
 
 	manifestRemote := remoteBase + "/" + manifestFilename
 	if err := ensureRemoteDir(conn, remoteBase); err != nil {
@@ -1246,19 +1275,23 @@ func (w *Worker) maybeTriggerUSBInstall(ctx context.Context, cfg store.Settings)
 		return false
 	}
 
-	// Close FTP cleanly before launching homebrew via wiiload.
+	// Close FTP cleanly before launching homebrew via wiiload (or letting Keep-Awake Sync pick it up).
 	_ = conn.Quit()
 	time.Sleep(250 * time.Millisecond)
 
-	log.Printf("[ftp-worker] pushing Wii U Auto-Installer via wiiload (%s:%d) for %d title(s) -> USB", cfg.FTPHost, cfg.WiiloadPort, len(jobs))
-	if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
-		msg := fmt.Sprintf("wiiload port %d unreachable (reboot Wii U once if wiiload.wps was just installed): %v", cfg.WiiloadPort, err)
-		log.Printf("[ftp-worker] %s", msg)
-		for _, j := range jobs {
-			_ = w.store.UpdateInstallStatus(j.ID, store.InstallStatusPending, 0, j.BytesTotal, msg)
+	if syncAwake {
+		log.Printf("[ftp-worker] dispatched %d title(s) -> USB to active Keep-Awake Sync Mode (skipped wiiload)", len(jobs))
+	} else {
+		log.Printf("[ftp-worker] pushing Wii U Auto-Installer via wiiload (%s:%d) for %d title(s) -> USB", cfg.FTPHost, cfg.WiiloadPort, len(jobs))
+		if err := w.sendWiiloadFn(ctx, strings.TrimSpace(cfg.FTPHost), cfg.WiiloadPort, embeddedAutoInstallerWUHB); err != nil {
+			msg := fmt.Sprintf("wiiload port %d unreachable (reboot Wii U once if wiiload.wps was just installed): %v", cfg.WiiloadPort, err)
+			log.Printf("[ftp-worker] %s", msg)
+			for _, j := range jobs {
+				_ = w.store.UpdateInstallStatus(j.ID, store.InstallStatusPending, 0, j.BytesTotal, msg)
+			}
+			_ = w.store.UpdateWorkerHeartbeat(true, 0, "wiiload port 4299 not active — reboot Wii U once to enable auto-install", true)
+			return false
 		}
-		_ = w.store.UpdateWorkerHeartbeat(true, 0, "wiiload port 4299 not active — reboot Wii U once to enable auto-install", true)
-		return false
 	}
 
 	w.menuIdleSince = time.Time{}

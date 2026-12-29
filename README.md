@@ -171,9 +171,12 @@ If you prefer copying files onto your SD card manually from a computer:
 
 ### Recommended Wii U Quality-of-Life Tweaks
 
+- **Keep-Awake Sync Mode (No System Settings Changes Required!)**: Need to leave a large overnight queue transferring without turning off Auto Power-Down in Wii U System Settings? Simply open **`Wii U Auto-Installer`** from your Wii U Home Menu:
+  - Pauses Auto Power-Down (`IMDisableAPD`) while open and restores your System Settings automatically on exit.
+  - Keeps Aroma's FTP server active and installs each game straight to USB as soon as it finishes uploading.
+  - Press **`[Y]`** to put the GamePad display into standby (any button wakes it), **`[X]`** to toggle auto-return to the Wii U Menu once the queue finishes + 5 quiet minutes (so Nintendo's normal Auto Power-Down shuts off the console afterward), or **`[B]` / `[HOME]`** to exit immediately.
 - **Autoboot into Aroma**: Run **PayloadLoader Installer** on your Wii U and set **Aroma** as the default autoboot environment so you don't have to pick an environment on every boot.
 - **Mii Auto Sign-In**: In Wii U **User Settings**, enable automatic sign-in for your primary Mii so the console lands directly on the Home Menu (allowing hands-free installs without touching the GamePad).
-- **Disable Auto Power-Down**: In Wii U **System Settings → Power Settings**, disable *Auto Power-Down* if you plan to leave large overnight FTP transfers running.
 - **Wired Ethernet Adapter**: If you want faster, more reliable FTP transfers than Wii U Wi-Fi, use a USB 2.0 adapter with the original **ASIX AX88772 / AX88772A** chipset (such as the official Nintendo `RVL-015` / `WUP-010`). Newer `AX88772C` and Realtek USB adapters are not natively supported by Wii U OS.
 
 ---

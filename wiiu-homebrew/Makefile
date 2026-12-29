@@ -62,7 +62,7 @@ else
 DEPENDS := $(OFILES:.o=.d)
 
 $(OUTPUT).wuhb: $(OUTPUT).rpx
-	wuhbtool $< $@ --name="$(APP_NAME)" --short-name="$(APP_SHORTNAME)" --author="$(APP_AUTHOR)"
+	wuhbtool $< $@ --name="$(APP_NAME)" --short-name="$(APP_SHORTNAME)" --author="$(APP_AUTHOR)" --icon=$(CURDIR)/icon.png
 
 $(OUTPUT).rpx: $(OUTPUT).elf
 
