@@ -1,0 +1,15 @@
+# Override for building container images locally from source:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+
+services:
+  wiiu-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+
+  wiiu-ftp-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: ftp-worker

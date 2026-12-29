@@ -1,0 +1,50 @@
+name: wiiu-downloader
+
+services:
+  wiiu-web:
+    image: ghcr.io/tylermiranda/wiiu-downloader-web:${IMAGE_TAG:-latest}
+    container_name: wiiu-web
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8840}:8840"
+    environment:
+      TZ: ${TZ:-UTC}
+      LISTEN_ADDR: ":8840"
+      DATA_DIR: "/data"
+      DOWNLOADS_DIR: "/downloads"
+      SERVER_NAME: ${SERVER_NAME:-Server}
+      CALLBACK_URL: ${CALLBACK_URL:-}
+      PUBLIC_HTTPS_URL: ${PUBLIC_HTTPS_URL:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      DOWNLOADS_DISPLAY_PATH: ${DOWNLOADS_DISPLAY_PATH:-/downloads/wup}
+    volumes:
+      - ${HOST_DATA_DIR:-./data}:/data
+      - ${HOST_DOWNLOADS_DIR:-./downloads}:/downloads
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8840/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  wiiu-ftp-worker:
+    image: ghcr.io/tylermiranda/wiiu-downloader-ftp-worker:${IMAGE_TAG:-latest}
+    container_name: wiiu-ftp-worker
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    depends_on:
+      - wiiu-web
+    environment:
+      TZ: ${TZ:-UTC}
+      DATA_DIR: "/data"
+      DOWNLOADS_DIR: "/downloads"
+      SERVER_NAME: ${SERVER_NAME:-Server}
+      CALLBACK_URL: ${CALLBACK_URL:-}
+    volumes:
+      - ${HOST_DATA_DIR:-./data}:/data
+      - ${HOST_DOWNLOADS_DIR:-./downloads}:/downloads
+    security_opt:
+      - no-new-privileges:true

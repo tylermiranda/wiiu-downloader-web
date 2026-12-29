@@ -1,0 +1,658 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="Wii U DL">
+  <meta name="theme-color" content="#12151c">
+  <title>Wii U Downloader</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Hardware Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="/icons/icon-192.png" alt="" class="brand-icon" width="34" height="34">
+        <div class="brand-text">
+          <span class="brand-title">Wii U Downloader</span>
+          <span class="brand-sub" id="catalogMeta">Self-Hosted · NUS Archive</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Main views">
+        <button class="nav-tab is-active" data-tab="catalog" role="tab" aria-selected="true">
+          Catalog
+        </button>
+        <button class="nav-tab" data-tab="queue" role="tab" aria-selected="false">
+          Queue <span class="tab-badge is-hidden" id="queueBadge">0</span>
+        </button>
+        <button class="nav-tab" data-tab="library" role="tab" aria-selected="false">
+          Library<span class="tab-label-long"> &amp; Wii U</span> <span class="tab-badge" id="libraryBadge">0</span>
+        </button>
+        <button class="nav-tab" data-tab="storage" role="tab" aria-selected="false">
+          Storage
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <button class="wiiu-pill" id="wiiuStatusBtn" title="Configure Wii U FTP sync">
+          <span class="led led-idle" id="wiiuLed"></span>
+          <span class="wiiu-pill-text" id="wiiuStatusText">Checking Wii U...</span>
+        </button>
+        <button class="icon-btn" id="openSettingsBtn" aria-label="Settings" title="Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Live Transfer Strip (visible whenever a NUS download, FTP upload, or USB install is active) -->
+    <div class="live-strip is-hidden" id="liveStrip"></div>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- TAB 1: CATALOG -->
+      <section class="view is-active" id="view-catalog">
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input type="search" id="searchInput" placeholder="Search Wii U titles or Title ID (e.g. Mario Kart, Zelda)..." autocomplete="off">
+            <kbd class="search-hint">/</kbd>
+          </div>
+
+          <div class="filter-group" role="group" aria-label="Region filter" id="regionFilters">
+            <button class="seg-btn is-active" data-region="usa">USA</button>
+            <button class="seg-btn" data-region="eur">EUR</button>
+            <button class="seg-btn" data-region="jpn">JPN</button>
+            <button class="seg-btn" data-region="all">All</button>
+          </div>
+
+          <select class="select-input" id="mpFilter" aria-label="Multiplayer filter">
+            <option value="">All Players</option>
+            <option value="any">Multiplayer (2+)</option>
+            <option value="local">Local Couch (2+)</option>
+            <option value="4p">4+ Players</option>
+            <option value="online">Online</option>
+          </select>
+
+          <select class="select-input" id="vcFilter" aria-label="Platform filter">
+            <option value="">All Platforms</option>
+            <option value="wiiu">Wii U Only</option>
+            <option value="any">All Virtual Console</option>
+          </select>
+
+          <select class="select-input mobile-sort-select" id="mobileSortSelect" aria-label="Sort catalog">
+            <option value="name:asc">Sort: Title (A–Z)</option>
+            <option value="name:desc">Sort: Title (Z–A)</option>
+            <option value="rating:desc">Sort: Highest Rated</option>
+            <option value="rating:asc">Sort: Lowest Rated</option>
+            <option value="release_date:desc">Sort: Newest Release</option>
+            <option value="release_date:asc">Sort: Oldest Release</option>
+          </select>
+        </div>
+
+        <div class="category-bar" id="categoryBar">
+          <button class="cat-pill is-active" data-category="game">Games <span class="cat-count" data-count="game">0</span></button>
+          <button class="cat-pill" data-category="update">Updates <span class="cat-count" data-count="update">0</span></button>
+          <button class="cat-pill" data-category="dlc">DLC <span class="cat-count" data-count="dlc">0</span></button>
+          <button class="cat-pill" data-category="demo">Demos <span class="cat-count" data-count="demo">0</span></button>
+          <button class="cat-pill" data-category="all">All <span class="cat-count" data-count="all">0</span></button>
+          <div class="cat-spacer"></div>
+          <label class="toggle-inline hide-owned-toggle">
+            <input type="checkbox" id="hideOwnedToggle">
+            <span>Hide Owned</span>
+          </label>
+          <span class="result-summary" id="resultSummary">Loading catalog...</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-check"><input type="checkbox" id="selectPageCheckbox" aria-label="Select visible page"></th>
+                <th class="col-title">
+                  <button type="button" class="sort-btn is-active" data-sort="name">Title <span class="sort-arrow">▲</span></button>
+                </th>
+                <th class="col-rating">
+                  <button type="button" class="sort-btn" data-sort="rating">Rating <span class="sort-arrow"></span></button>
+                </th>
+                <th class="col-release">
+                  <button type="button" class="sort-btn" data-sort="release_date">Released <span class="sort-arrow"></span></button>
+                </th>
+                <th class="col-players">Players</th>
+                <th class="col-kind">Type</th>
+                <th class="col-size">Size</th>
+                <th class="col-actions">Links &amp; Actions</th>
+              </tr>
+            </thead>
+            <tbody id="catalogBody">
+              <tr><td colspan="8" class="empty-row">Loading Wii U title catalog...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination-bar" id="paginationBar">
+          <div class="page-size-wrap">
+            <select class="select-input select-sm" id="pageSizeSelect" aria-label="Items per page">
+              <option value="30">30 / page</option>
+              <option value="60" selected>60 / page</option>
+              <option value="120">120 / page</option>
+            </select>
+          </div>
+          <div class="page-controls">
+            <button class="btn btn-ghost btn-xs" id="prevPageBtn" disabled>Prev</button>
+            <div class="page-numbers" id="pageNumbers"></div>
+            <button class="btn btn-ghost btn-xs" id="nextPageBtn" disabled>Next</button>
+          </div>
+          <form class="page-jump" id="pageJumpForm">
+            <span class="page-info" id="pageInfo">Page 1 of 1</span>
+            <input type="number" id="pageJumpInput" min="1" max="1" inputmode="numeric" placeholder="Page" aria-label="Jump to page">
+            <button type="submit" class="btn btn-ghost btn-xs">Go</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 2: QUEUE -->
+      <section class="view" id="view-queue">
+        <div class="section-header">
+          <div>
+            <h1>Download Queue</h1>
+            <p class="section-desc">Downloads encrypted WUP Installer packages directly from Nintendo NUS to your server, then hands off to the separate Wii U FTP worker.</p>
+          </div>
+          <div class="section-actions">
+            <button class="btn btn-secondary" id="pauseResumeBtn">Pause Queue</button>
+          </div>
+        </div>
+
+        <div id="activeDownloadZone"></div>
+
+        <div class="subhead">Queued &amp; Recent</div>
+        <div class="list-stack" id="queueList"></div>
+      </section>
+
+      <!-- TAB 3: LIBRARY & WII U FTP SYNC -->
+      <section class="view" id="view-library">
+        <div class="section-header">
+          <div>
+            <h1 id="libraryHeading">Library &amp; Wii U Sync</h1>
+            <p class="section-desc">Titles archived in <code id="downloadsDisplayPath">/downloads/wup</code>. Each game transfers to SD and auto-installs to your Wii U USB drive.</p>
+          </div>
+          <div class="section-actions">
+            <button class="btn btn-secondary" id="testFtpInlineBtn">Scan Wii U</button>
+            <button class="btn btn-ghost" id="openFtpSettingsBtn">FTP Settings</button>
+          </div>
+        </div>
+
+        <div class="worker-banner" id="workerBanner"></div>
+        <div id="companionSetupBannerLib"></div>
+        <div id="sdStagedPanel"></div>
+        <div class="list-stack" id="libraryList"></div>
+      </section>
+
+      <!-- TAB 4: 3-TIER STORAGE & HISTORY -->
+      <section class="view" id="view-storage">
+        <div class="section-header">
+          <div>
+            <h1 id="storageHeading">Wii U &amp; Server Storage</h1>
+            <p class="section-desc" id="storageLastScanned">Track USB HDD &amp; SD capacity over time, uninstall USB games safely (saves preserved), and manage SD &amp; server space.</p>
+          </div>
+          <div class="section-actions">
+            <button class="btn btn-primary" id="scanStorageBtn">Scan Wii U Storage &amp; Games</button>
+          </div>
+        </div>
+
+        <div id="companionSetupBannerStorage"></div>
+        <div class="storage-cards" id="storageCards"></div>
+
+        <div class="storage-chart-card">
+          <div class="storage-card-head">
+            <div>
+              <div class="storage-card-title">USB HDD Usage Over Time</div>
+              <div class="form-hint" id="storageChartSub">Automatic snapshots on every install, uninstall, and scan.</div>
+            </div>
+            <div class="filter-group" id="historyRangeGroup" role="group" aria-label="History range">
+              <button type="button" class="seg-btn" data-days="7">7D</button>
+              <button type="button" class="seg-btn is-active" data-days="30">30D</button>
+              <button type="button" class="seg-btn" data-days="0">All</button>
+            </div>
+          </div>
+          <div class="storage-chart-wrap" id="storageChartWrap"></div>
+          <div class="storage-tooltip is-hidden" id="storageChartTooltip"></div>
+          <div class="storage-events" id="storageEventsList"></div>
+        </div>
+
+        <div class="storage-section">
+          <div class="storage-section-head">
+            <div>
+              <h2>Installed on Wii U USB HDD <span class="badge badge-game" id="usbInstalledCountBadge">0</span></h2>
+              <p class="form-hint">Exact on-disk sizes reported by CafeOS. Uninstalling removes only game/update/DLC binaries — save data in <code>/usr/save/</code> is always preserved.</p>
+            </div>
+          </div>
+
+          <div class="toolbar storage-toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+              <input type="search" id="usbSearchInput" placeholder="Filter installed USB games or Title ID..." autocomplete="off">
+            </div>
+            <select class="select-input" id="usbCatFilter" aria-label="Installed type filter">
+              <option value="all">All Types</option>
+              <option value="game">Games</option>
+              <option value="update">Updates</option>
+              <option value="dlc">DLC</option>
+            </select>
+            <select class="select-input" id="usbSortSelect" aria-label="Sort installed titles">
+              <option value="size:desc">Largest First</option>
+              <option value="size:asc">Smallest First</option>
+              <option value="name:asc">Name (A–Z)</option>
+            </select>
+          </div>
+
+          <div class="usb-select-bar is-hidden" id="usbSelectionBar">
+            <div class="dock-left">
+              <span class="dock-count" id="usbSelectSummary">0 selected</span>
+              <button type="button" class="btn-link" id="usbClearSelectBtn">Clear</button>
+            </div>
+            <button type="button" class="btn btn-danger btn-xs" id="usbBatchUninstallBtn">Uninstall Selected from USB</button>
+          </div>
+
+          <div class="list-stack" id="usbInstalledList"></div>
+        </div>
+
+        <div class="storage-section">
+          <div class="storage-section-head">
+            <div>
+              <h2>Wii U SD Card Staging (<code>/install</code>)</h2>
+              <p class="form-hint">Install staged WUP folders to USB or delete unneeded staging folders directly over FTP.</p>
+            </div>
+            <div class="section-actions" id="storageSdActions"></div>
+          </div>
+          <div class="list-stack" id="storageSdList"></div>
+        </div>
+
+        <div class="storage-section">
+          <div class="storage-section-head">
+            <div>
+              <h2 id="serverArchiveHeading">Server Archive (<code>/downloads</code>)</h2>
+              <p class="form-hint">Reclaim local server storage by deleting WUP copies of titles already installed on your Wii U USB drive.</p>
+            </div>
+            <div class="section-actions" id="storageServerActions"></div>
+          </div>
+          <div class="list-stack" id="storageServerList"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Batch Selection Action Dock -->
+    <div class="selection-dock is-hidden" id="selectionDock">
+      <div class="dock-left">
+        <span class="dock-count" id="dockCount">0 selected</span>
+        <button class="btn-link" id="clearSelectionBtn">Clear</button>
+      </div>
+      <div class="dock-right">
+        <label class="toggle-inline">
+          <input type="checkbox" id="batchDecryptToggle">
+          <span>Also decrypt for Cemu</span>
+        </label>
+        <button class="btn btn-primary" id="queueSelectedBtn">Download Selected</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide-over: Game Detail Quick-View Drawer -->
+  <div class="drawer-backdrop is-hidden" id="detailBackdrop">
+    <aside class="drawer drawer-wide" role="dialog" aria-labelledby="detailTitle">
+      <div class="drawer-head">
+        <div style="min-width:0;">
+          <h2 id="detailTitle">Game Details</h2>
+          <p class="drawer-sub" id="detailSubtitle"></p>
+        </div>
+        <button class="icon-btn" id="closeDetailBtn" aria-label="Close">&times;</button>
+      </div>
+      <div class="drawer-body" id="detailBody"></div>
+      <div class="drawer-footer">
+        <button type="button" class="btn btn-ghost" id="detailFilesBtn">Specific Files</button>
+        <button type="button" class="btn btn-primary" id="detailQueueBtn">Queue Download</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Slide-over: Settings Drawer -->
+  <div class="drawer-backdrop is-hidden" id="settingsBackdrop">
+    <aside class="drawer" role="dialog" aria-labelledby="settingsTitle">
+      <div class="drawer-head">
+        <h2 id="settingsTitle">Settings</h2>
+        <button class="icon-btn" id="closeSettingsBtn" aria-label="Close">&times;</button>
+      </div>
+      <form class="drawer-body" id="settingsForm">
+        <div class="form-section">
+          <h3>Push Notifications &amp; iOS PWA</h3>
+          <p class="form-hint">Get native lock-screen notifications when downloads, FTP uploads, or Wii U USB installs finish.</p>
+
+          <div class="push-box" id="pushStatusBox">Checking notification support...</div>
+
+          <div class="push-actions" id="pushActionsRow">
+            <button type="button" class="btn btn-primary btn-xs" id="togglePushBtn">Enable Push Notifications</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="testPushBtn">Send Test Notification</button>
+          </div>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Notify when NUS download completes</div>
+              <div class="switch-sub">Alerts when a game finishes downloading to your server.</div>
+            </div>
+            <input type="checkbox" id="setNotifyDownload">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Notify when Wii U FTP syncs / waits for Menu</div>
+              <div class="switch-sub">Alerts when a game reaches the SD card or needs the Wii U Menu.</div>
+            </div>
+            <input type="checkbox" id="setNotifyFtp">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Notify when USB install finishes</div>
+              <div class="switch-sub">Alerts when a game is installed to your Wii U USB drive.</div>
+            </div>
+            <input type="checkbox" id="setNotifyInstall">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Notify on download, FTP, or install errors</div>
+              <div class="switch-sub">Alerts if a job fails so you can retry right away.</div>
+            </div>
+            <input type="checkbox" id="setNotifyErrors">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Notify when Wii U USB space is low</div>
+              <div class="switch-sub">Alerts once when USB free space drops below your threshold below.</div>
+            </div>
+            <input type="checkbox" id="setNotifyLowSpace">
+          </label>
+
+          <label class="field">
+            <span>Low USB Space Alert Threshold (GB, 0 = off)</span>
+            <input type="number" id="setLowUsbAlertGb" min="0" max="1000" value="20">
+          </label>
+        </div>
+
+        <div class="form-section">
+          <h3>Wii U FTP Sync Worker</h3>
+          <p class="form-hint">Runs in a separate background container. Checks for Aroma FTPiiU on your LAN and resumes partial transfers automatically.</p>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Enable Automatic Wii U FTP Sync</div>
+              <div class="switch-sub">Allow the background worker to poll and upload to the console.</div>
+            </div>
+            <input type="checkbox" id="setFtpEnabled">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Auto-queue new downloads for Wii U</div>
+              <div class="switch-sub">Immediately queue completed WUP titles for FTP transfer.</div>
+            </div>
+            <input type="checkbox" id="setFtpAutoQueue">
+          </label>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>Wii U IP Address</span>
+              <input type="text" id="setFtpHost" placeholder="192.168.1.xxx" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>FTP Port</span>
+              <input type="number" id="setFtpPort" min="1" max="65535" value="21">
+            </label>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>Username</span>
+              <input type="text" id="setFtpUser" placeholder="anonymous">
+            </label>
+            <label class="field">
+              <span>Password</span>
+              <input type="password" id="setFtpPass" placeholder="(optional)">
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Remote Wii U SD Install Path</span>
+            <input type="text" id="setFtpRemoteDir" placeholder="/fs/vol/external01/install">
+            <div class="preset-row">
+              <button type="button" class="preset-chip" data-path="/fs/vol/external01/install">Aroma ftpd (/fs/vol/external01/install)</button>
+              <button type="button" class="preset-chip" data-path="/sd/install">Classic (/sd/install)</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>Offline Poll Interval (seconds)</span>
+            <input type="number" id="setFtpPollSec" min="5" max="600" value="30">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Delete server copy after verified FTP</div>
+              <div class="switch-sub">Off by default — keeps your WUP archive on the server.</div>
+            </div>
+            <input type="checkbox" id="setFtpDeleteAfter">
+          </label>
+
+          <div class="probe-box">
+            <button type="button" class="btn btn-secondary" id="drawerTestFtpBtn">Test Connection &amp; Detect SD Path</button>
+            <div class="probe-result is-hidden" id="probeResult"></div>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <h3>Auto-Install to Wii U USB Drive</h3>
+          <p class="form-hint">Pushes <strong>Wii U Auto-Installer</strong> over Aroma <code>wiiload</code> after FTP completes. Always targets your USB drive — refuses to touch internal NAND if USB is unplugged.</p>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Auto-install to USB after FTP</div>
+              <div class="switch-sub">Automatically launch Wii U Auto-Installer once files finish verifying on SD.</div>
+            </div>
+            <input type="checkbox" id="setAutoInstall">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Install after each game (prevents SD overflow)</div>
+              <div class="switch-sub">Installs &amp; clears SD after every game before transferring the next queued title.</div>
+            </div>
+            <input type="checkbox" id="setAutoInstallPerGame">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Only launch when on Wii U Menu</div>
+              <div class="switch-sub">Waits politely while you're playing a game so nothing gets interrupted.</div>
+            </div>
+            <input type="checkbox" id="setAutoInstallMenuOnly">
+          </label>
+
+          <label class="field">
+            <span>Wii U Menu Idle Delay Before Auto-Install (seconds)</span>
+            <input type="number" id="setAutoInstallMenuIdleSec" min="0" max="3600" value="180">
+            <span class="form-hint">Console must stay on the Wii U Menu this long before auto-install triggers (prevents interrupting game switches).</span>
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Clean SD staging folder after USB install</div>
+              <div class="switch-sub">Removes the copy from <code>sd:/install/</code> after USB install succeeds (keeps server archive).</div>
+            </div>
+            <input type="checkbox" id="setAutoInstallDeleteSD">
+          </label>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>Server Callback URL (for live progress)</span>
+              <input type="text" id="setCallbackURL" placeholder="http://your-server-ip:8840">
+            </label>
+            <label class="field">
+              <span>Wiiload Port</span>
+              <input type="number" id="setWiiloadPort" min="1" max="65535" value="4299">
+            </label>
+          </div>
+
+          <div class="probe-box companion-box">
+            <div class="companion-pills" id="companionStatusPills">
+              <span class="badge badge-muted">Checking Wii U companion apps...</span>
+            </div>
+            <button type="button" class="btn btn-primary" id="installWiiloadBtn" style="width:100%;">1-Click Install / Update Wii U Auto-Installer + wiiload.wps</button>
+            <div class="probe-result is-hidden" id="wiiloadResult"></div>
+
+            <details class="setup-guide">
+              <summary>Step-by-Step Wii U Aroma Setup Guide</summary>
+              <ol>
+                <li>On your Aroma-modded Wii U, make sure <strong>FTPiiU Everywhere</strong> (<code>ftpiiu_plugin</code>) is enabled and give your Wii U a static IP in your router.</li>
+                <li>Enter your Wii U's IP above, tap <strong>Test Connection &amp; Detect SD Path</strong>, and verify your <strong>Server Callback URL</strong> points to this server's LAN IP (e.g. <code>http://192.168.1.50:8840</code>).</li>
+                <li>Tap <strong>1-Click Install / Update Wii U Auto-Installer + wiiload.wps</strong> above — this automatically uploads <code>wiiload.wps</code> to <code>sd:/wiiu/environments/aroma/plugins/</code> and <code>WiiUAutoInstaller.wuhb</code> to <code>sd:/wiiu/apps/</code> over FTP (no SD card removal needed).</li>
+                <li><strong>Reboot your Wii U once</strong> so Aroma loads <code>wiiload.wps</code>.</li>
+                <li><em>Recommended for hands-free installs:</em> enable <strong>Auto Sign-In</strong> on a Mii profile in Wii U User Settings (Aroma's <code>wiiload</code> cannot launch apps while sitting on the "Select a User" screen) and connect a Wii U-formatted <strong>USB drive</strong>.</li>
+              </ol>
+            </details>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <h3>Download Defaults</h3>
+
+          <label class="field">
+            <span>Default Catalog Region</span>
+            <select id="setDefaultRegion">
+              <option value="usa">USA</option>
+              <option value="eur">Europe</option>
+              <option value="jpn">Japan</option>
+              <option value="all">All Regions</option>
+            </select>
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Suggest related Update &amp; DLC</div>
+              <div class="switch-sub">Prompt to also queue matching updates and DLC when adding a game.</div>
+            </div>
+            <input type="checkbox" id="setSuggestRelated">
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-label">Also decrypt for Cemu by default</div>
+              <div class="switch-sub">Writes decrypted code/content/meta alongside WUP encrypted files.</div>
+            </div>
+            <input type="checkbox" id="setDecryptAlso">
+          </label>
+        </div>
+
+        <div class="form-section">
+          <h3>Title Database</h3>
+          <div class="db-refresh-row">
+            <span class="form-hint" id="settingsDbInfo">Bundled snapshot loaded</span>
+            <button type="button" class="btn btn-ghost" id="refreshDbBtn">Refresh from NUSspli DB</button>
+          </div>
+        </div>
+
+        <div class="drawer-footer">
+          <button type="button" class="btn btn-ghost" id="cancelSettingsBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
+        </div>
+      </form>
+    </aside>
+  </div>
+
+  <!-- Slide-over: Specific Files Drawer -->
+  <div class="drawer-backdrop is-hidden" id="filesBackdrop">
+    <aside class="drawer drawer-wide" role="dialog" aria-labelledby="filesTitle">
+      <div class="drawer-head">
+        <div>
+          <h2 id="filesTitle">Specific Files</h2>
+          <p class="drawer-sub" id="filesSubtitle"></p>
+        </div>
+        <button class="icon-btn" id="closeFilesBtn" aria-label="Close">&times;</button>
+      </div>
+      <div class="drawer-body">
+        <div class="files-controls">
+          <input type="search" id="filesSearchInput" placeholder="Filter paths (e.g. meta/, content/)...">
+          <button type="button" class="btn btn-ghost" id="filesSelectAllBtn">Select Visible</button>
+          <button type="button" class="btn btn-ghost" id="filesClearBtn">Clear</button>
+        </div>
+        <div class="files-list" id="filesList"></div>
+      </div>
+      <div class="drawer-footer">
+        <span class="files-summary" id="filesSummary">0 files selected</span>
+        <button type="button" class="btn btn-primary" id="downloadFilesBtn" disabled>Extract Selected to Server</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal: Related Update & DLC Confirmation -->
+  <div class="modal-backdrop is-hidden" id="relatedBackdrop">
+    <div class="modal" role="dialog" aria-labelledby="relatedTitle">
+      <div class="modal-head">
+        <h3 id="relatedTitle">Include Update &amp; DLC?</h3>
+        <button class="icon-btn" id="closeRelatedBtn" aria-label="Close">&times;</button>
+      </div>
+      <p class="modal-sub" id="relatedSub"></p>
+      <div class="related-list" id="relatedList"></div>
+      <label class="toggle-inline related-decrypt">
+        <input type="checkbox" id="relatedDecryptToggle">
+        <span>Also decrypt for Cemu (keeps WUP encrypted files for Wii U)</span>
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="queueBaseOnlyBtn">Base Title Only</button>
+        <button type="button" class="btn btn-primary" id="queueWithRelatedBtn">Queue Selected</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Safe USB Uninstall -->
+  <div class="modal-backdrop is-hidden" id="uninstallBackdrop">
+    <div class="modal" role="dialog" aria-labelledby="uninstallTitle">
+      <div class="modal-head">
+        <h3 id="uninstallTitle">Uninstall from Wii U USB?</h3>
+        <button class="icon-btn" id="closeUninstallBtn" aria-label="Close">&times;</button>
+      </div>
+      <p class="modal-sub" id="uninstallSub"></p>
+      <div class="related-list" id="uninstallList"></div>
+      <div class="uninstall-safety-note">
+        Strictly USB-only — save data in <code>/usr/save/</code> is always preserved.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="cancelUninstallBtn">Cancel</button>
+        <button type="button" class="btn btn-danger" id="confirmUninstallBtn">Uninstall from USB</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

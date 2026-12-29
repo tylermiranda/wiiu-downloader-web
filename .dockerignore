@@ -1,0 +1,11 @@
+.git
+.DS_Store
+.env
+tasks/
+data/
+downloads/
+docs/
+wiiu-homebrew/build/
+*.db
+*.db-shm
+*.db-wal

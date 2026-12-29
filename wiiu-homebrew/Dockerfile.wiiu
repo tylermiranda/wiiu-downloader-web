@@ -1,0 +1,11 @@
+# syntax=docker/dockerfile:1
+
+FROM devkitpro/devkitppc:20260503 AS builder
+COPY --from=ghcr.io/wiiu-env/libmocha:20260331 /artifacts $DEVKITPRO
+
+ENV WUT_ROOT=$DEVKITPRO/wut \
+    PATH=$DEVKITPPC/bin:$DEVKITPRO/tools/bin:$PATH
+
+WORKDIR /project
+COPY . .
+RUN make -j$(nproc)

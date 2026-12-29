@@ -1,0 +1,16 @@
+.DS_Store
+.env
+compose.override.yaml
+data/
+downloads/
+tasks/
+*.db
+*.db-shm
+*.db-wal
+wiiu-web
+wiiu-ftp-worker
+wiiu-homebrew/build/
+wiiu-homebrew/*.wuhb
+wiiu-homebrew/*.rpx
+wiiu-homebrew/*.elf
+wiiu-homebrew/*.map
