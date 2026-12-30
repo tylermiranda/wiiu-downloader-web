@@ -124,6 +124,10 @@ typedef struct {
 } StrBuf;
 
 static UiState gUi;
+static Manifest gManifest;
+static Manifest gPullManifest;
+static SyncNextResp gSyncResp;
+static char gHttpHdrBuf[4096];
 
 static bool sbInit(StrBuf *sb, size_t initialCap) {
     sb->data = (char *)malloc(initialCap);
@@ -417,12 +421,13 @@ static bool parseHttpHeaders(
     *outContentLength = -1;
     *outLeftoverLen = 0;
 
-    char hdr[4096];
+    char *hdr = gHttpHdrBuf;
+    const size_t hdrCap = sizeof(gHttpHdrBuf);
     size_t hlen = 0;
     char *sep = NULL;
 
-    while (hlen + 1 < sizeof(hdr)) {
-        ssize_t n = recvTimeout(fd, hdr + hlen, sizeof(hdr) - 1 - hlen, timeoutSec);
+    while (hlen + 1 < hdrCap) {
+        ssize_t n = recvTimeout(fd, hdr + hlen, hdrCap - 1 - hlen, timeoutSec);
         if (n == -3) continue;
         if (n <= 0) return false;
         hlen += (size_t)n;
@@ -1834,19 +1839,18 @@ static int runDirectHttpPullJob(
     }
 
     /* Immediately install straight to USB HDD with zero wait or wiiload relaunch! */
-    Manifest m;
-    memset(&m, 0, sizeof(m));
-    copyBounded(m.mode, sizeof(m.mode), "install");
-    copyBounded(m.server_name, sizeof(m.server_name), sc->server_name);
-    copyBounded(m.callback_host, sizeof(m.callback_host), sc->host);
-    m.callback_port = sc->port;
-    m.delete_sd = pull->delete_sd;
-    m.job_count = 1;
-    m.jobs[0].job_id = pull->job_id;
-    copyBounded(m.jobs[0].folder, sizeof(m.jobs[0].folder), pull->remote_folder);
-    copyBounded(m.jobs[0].name, sizeof(m.jobs[0].name), pull->title_name);
+    memset(&gPullManifest, 0, sizeof(gPullManifest));
+    copyBounded(gPullManifest.mode, sizeof(gPullManifest.mode), "install");
+    copyBounded(gPullManifest.server_name, sizeof(gPullManifest.server_name), sc->server_name);
+    copyBounded(gPullManifest.callback_host, sizeof(gPullManifest.callback_host), sc->host);
+    gPullManifest.callback_port = sc->port;
+    gPullManifest.delete_sd = pull->delete_sd;
+    gPullManifest.job_count = 1;
+    gPullManifest.jobs[0].job_id = pull->job_id;
+    copyBounded(gPullManifest.jobs[0].folder, sizeof(gPullManifest.jobs[0].folder), pull->remote_folder);
+    copyBounded(gPullManifest.jobs[0].name, sizeof(gPullManifest.jobs[0].name), pull->title_name);
 
-    return executeManifest(fsa, usbPath, usbTarget, &m, true);
+    return executeManifest(fsa, usbPath, usbTarget, &gPullManifest, true);
 }
 
 /* ==================== Keep-Awake Sync Mode ==================== */
@@ -1986,22 +1990,21 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
         if (hasServerCfg && httpRespBuf && (lastHttpPoll == 0 || OSTicksToMilliseconds(now - lastHttpPoll) >= 3000)) {
             lastHttpPoll = now;
             if (httpGetText(&sc, "/api/sync/next", httpRespBuf, HTTP_BUF_SIZE)) {
-                SyncNextResp resp;
-                if (parseSyncNextResponse(httpRespBuf, &sc, &resp)) {
+                if (parseSyncNextResponse(httpRespBuf, &sc, &gSyncResp)) {
                     httpConnected = true;
-                    if (resp.server_name[0]) {
-                        copyBounded(sc.server_name, sizeof(sc.server_name), resp.server_name);
+                    if (gSyncResp.server_name[0]) {
+                        copyBounded(sc.server_name, sizeof(sc.server_name), gSyncResp.server_name);
                         uiSetHeaderServer(&gUi, sc.server_name);
                     }
-                    downloadsActive = resp.downloads_active;
+                    downloadsActive = gSyncResp.downloads_active;
                     if (downloadsActive) {
                         lastActivityTime = OSGetSystemTime();
                     }
 
-                    if (strcmp(resp.action, "pull_install") == 0 && resp.file_count > 0) {
+                    if (strcmp(gSyncResp.action, "pull_install") == 0 && gSyncResp.file_count > 0) {
                         bool userExited = false;
-                        int done = runDirectHttpPullJob(fsa, usbPath, usbTarget, &sc, &resp, &screenStandby, &userExited);
-                        freeSyncNextResp(&resp);
+                        int done = runDirectHttpPullJob(fsa, usbPath, usbTarget, &sc, &gSyncResp, &screenStandby, &userExited);
+                        freeSyncNextResp(&gSyncResp);
                         if (userExited) {
                             break;
                         }
@@ -2018,10 +2021,11 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                             );
                         }
                         continue;
-                    } else if (strcmp(resp.action, "scan") == 0 || strcmp(resp.action, "uninstall") == 0 || strcmp(resp.action, "install") == 0) {
-                        int done = executeManifest(fsa, usbPath, usbTarget, &resp.manifest, true);
-                        freeSyncNextResp(&resp);
-                        if (strcmp(resp.action, "install") == 0 && done > 0) {
+                    } else if (strcmp(gSyncResp.action, "scan") == 0 || strcmp(gSyncResp.action, "uninstall") == 0 || strcmp(gSyncResp.action, "install") == 0) {
+                        int done = executeManifest(fsa, usbPath, usbTarget, &gSyncResp.manifest, true);
+                        bool wasInstall = (strcmp(gSyncResp.action, "install") == 0);
+                        freeSyncNextResp(&gSyncResp);
+                        if (wasInstall && done > 0) {
                             sessionCompleted += done;
                         }
                         lastActivityTime = OSGetSystemTime();
@@ -2035,7 +2039,7 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                         }
                         continue;
                     }
-                    freeSyncNextResp(&resp);
+                    freeSyncNextResp(&gSyncResp);
                 }
             } else {
                 httpConnected = false;
@@ -2045,9 +2049,8 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
         /* 2. Fallback: check SD manifest every 3s if Direct HTTP isn't configured or offline */
         if ((!hasServerCfg || !httpConnected) && OSTicksToMilliseconds(now - lastManifestCheck) >= 3000) {
             lastManifestCheck = now;
-            Manifest m;
-            if (loadManifest(&m, true)) {
-                int done = executeManifest(fsa, usbPath, usbTarget, &m, true);
+            if (loadManifest(&gManifest, true)) {
+                int done = executeManifest(fsa, usbPath, usbTarget, &gManifest, true);
                 if (done > 0) {
                     sessionCompleted += done;
                 }
@@ -2159,11 +2162,10 @@ static void runSession() {
     }
     refreshStorageCards(fsa, usbPath, -1);
 
-    Manifest manifest;
-    if (loadManifest(&manifest, false)) {
+    if (loadManifest(&gManifest, false)) {
         /* Launched remotely over wiiload with a queued manifest: execute & return to Menu */
         writeSyncAwakeMarker(false);
-        executeManifest(fsa, usbPath, usbTarget, &manifest, false);
+        executeManifest(fsa, usbPath, usbTarget, &gManifest, false);
     } else {
         /* Launched manually from Wii U Home Menu: enter Keep-Awake Sync Mode (Direct HTTP Pull) */
         runKeepAwakeSyncLoop(fsa, usbPath, usbTarget);

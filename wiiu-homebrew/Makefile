@@ -18,7 +18,7 @@ APP_NAME       := Wii U Auto-Installer
 APP_SHORTNAME  := WiiUAutoInstall
 APP_AUTHOR     := tylermiranda
 
-CFLAGS   := $(MACHDEP) -O2 -Wall -Wextra -D__WIIU__ -D__WUT__ $(INCLUDE)
+CFLAGS   := $(MACHDEP) -O2 -Wall -Wextra -Werror=stack-usage=8192 -D__WIIU__ -D__WUT__ $(INCLUDE)
 CXXFLAGS := $(CFLAGS) -std=gnu++20 -fno-exceptions -fno-rtti
 ASFLAGS  := $(ARCH)
 LDFLAGS  := $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
