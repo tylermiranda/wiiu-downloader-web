@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +36,8 @@
 #include <coreinit/energysaver.h>
 #include <coreinit/filesystem_fsa.h>
 #include <coreinit/mcp.h>
+#include <coreinit/memdefaultheap.h>
+#include <coreinit/messagequeue.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
@@ -59,6 +62,9 @@
 #define MAX_USB_TITLES 2048
 #define MAX_PULL_FILES 512
 #define HTTP_BUF_SIZE (64 * 1024)
+#define SD_CHUNK_SIZE (256 * 1024) /* Exact WUT devoptab_fsa_write max single zero-copy DMA write */
+#define SD_RING_SLOTS 8            /* 8 x 256 KiB = 2 MiB async write ring cushion */
+#define SD_WRITER_STACK_SIZE (16 * 1024)
 #define AUTO_EXIT_QUIET_SECS 300
 
 typedef struct {
@@ -123,11 +129,27 @@ typedef struct {
     size_t cap;
 } StrBuf;
 
+typedef struct {
+    OSThread thread;
+    OSMessageQueue workQ;
+    OSMessageQueue freeQ;
+    OSMessage workMsgs[SD_RING_SLOTS + 2];
+    OSMessage freeMsgs[SD_RING_SLOTS + 2];
+    uint8_t *slots[SD_RING_SLOTS];
+    int slotCount;
+    uint8_t *stackBase;
+    int fileFd;
+    volatile bool writeError;
+    bool active;
+} AsyncSdWriter;
+
 static UiState gUi;
 static Manifest gManifest;
 static Manifest gPullManifest;
 static SyncNextResp gSyncResp;
 static char gHttpHdrBuf[4096];
+static char gHttpLeftoverBuf[4096];
+static AsyncSdWriter gSdWriter __attribute__((aligned(16)));
 
 static bool sbInit(StrBuf *sb, size_t initialCap) {
     sb->data = (char *)malloc(initialCap);
@@ -313,7 +335,27 @@ static void mkdirsForFile(const char *filePath) {
 
 /* ==================== Non-Blocking LAN HTTP Client ==================== */
 
-static int connectNonBlocking(const char *host, int port, int timeoutSec) {
+static void tuneBulkRecvSocket(int fd) {
+    int one = 1;
+    int zero = 0;
+    /* Enable RFC 1323 window scaling, SACK, and skip TCP slow-start on LAN */
+    (void)setsockopt(fd, SOL_SOCKET, SO_WINSCALE, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_TCPSACK, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSLOWSTART, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &zero, sizeof(zero));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    /* Request max default-pool receive buffer (128 KiB -> 64 KiB fallback) before SYN */
+    int rcvBuf = 128 * 1024;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf)) != 0) {
+        rcvBuf = 64 * 1024;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    }
+    int sndBuf = 32 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+}
+
+static int connectNonBlockingEx(const char *host, int port, int timeoutSec, bool bulkRecv) {
     if (!host || !host[0] || port <= 0) {
         return -1;
     }
@@ -321,6 +363,12 @@ static int connectNonBlocking(const char *host, int port, int timeoutSec) {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
         return -1;
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (bulkRecv) {
+        tuneBulkRecvSocket(fd);
     }
 
     int flags = fcntl(fd, F_GETFL, 0);
@@ -361,6 +409,10 @@ static int connectNonBlocking(const char *host, int port, int timeoutSec) {
         return -1;
     }
     return fd;
+}
+
+static int connectNonBlocking(const char *host, int port, int timeoutSec) {
+    return connectNonBlockingEx(host, port, timeoutSec, false);
 }
 
 static bool sendAllNonBlocking(int fd, const char *buf, size_t len) {
@@ -406,6 +458,18 @@ static ssize_t recvTimeout(int fd, void *buf, size_t cap, int timeoutSec) {
         return -3; /* retryable */
     }
     return n;
+}
+
+/* Fast-path non-blocking recv: avoids per-packet select() IOS IPC when bytes are already queued */
+static ssize_t recvFast(int fd, void *buf, size_t cap, int timeoutSec) {
+    ssize_t n = recv(fd, buf, cap, 0);
+    if (n >= 0) {
+        return n;
+    }
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        return -1;
+    }
+    return recvTimeout(fd, buf, cap, timeoutSec);
 }
 
 static bool parseHttpHeaders(
@@ -1516,9 +1580,130 @@ static int executeManifest(FSAClientHandle fsa, const char *usbPath, int usbTarg
     return succeeded;
 }
 
+/* ==================== Async Core-2 SD Writer (0x40-aligned 256 KiB DMA) ==================== */
+
+static bool writeAllFd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool sdWriterAlloc() {
+    memset(&gSdWriter, 0, sizeof(gSdWriter));
+    gSdWriter.fileFd = -1;
+    for (int i = 0; i < SD_RING_SLOTS; i++) {
+        uint8_t *p = (uint8_t *)MEMAllocFromDefaultHeapEx(SD_CHUNK_SIZE, 0x40);
+        if (!p) {
+            break;
+        }
+        gSdWriter.slots[gSdWriter.slotCount++] = p;
+    }
+    if (gSdWriter.slotCount == 0) {
+        return false;
+    }
+    if (gSdWriter.slotCount >= 2) {
+        gSdWriter.stackBase = (uint8_t *)MEMAllocFromDefaultHeapEx(SD_WRITER_STACK_SIZE, 0x40);
+    }
+    return true;
+}
+
+static void sdWriterFree() {
+    for (int i = 0; i < gSdWriter.slotCount; i++) {
+        if (gSdWriter.slots[i]) {
+            MEMFreeToDefaultHeap(gSdWriter.slots[i]);
+            gSdWriter.slots[i] = NULL;
+        }
+    }
+    gSdWriter.slotCount = 0;
+    if (gSdWriter.stackBase) {
+        MEMFreeToDefaultHeap(gSdWriter.stackBase);
+        gSdWriter.stackBase = NULL;
+    }
+    gSdWriter.fileFd = -1;
+    gSdWriter.active = false;
+}
+
+static int sdWriterThreadMain(int argc, const char **argv) {
+    (void)argc;
+    (void)argv;
+    while (true) {
+        OSMessage msg;
+        OSReceiveMessage(&gSdWriter.workQ, &msg, OS_MESSAGE_FLAGS_BLOCKING);
+        uint8_t *buf = (uint8_t *)msg.message;
+        uint32_t len = msg.args[0];
+        if (!buf) {
+            break; /* Stop sentinel */
+        }
+        if (!gSdWriter.writeError && len > 0) {
+            if (!writeAllFd(gSdWriter.fileFd, buf, (size_t)len)) {
+                gSdWriter.writeError = true;
+            }
+        }
+        OSMessage retMsg;
+        memset(&retMsg, 0, sizeof(retMsg));
+        retMsg.message = buf;
+        OSSendMessage(&gSdWriter.freeQ, &retMsg, OS_MESSAGE_FLAGS_BLOCKING);
+    }
+    return 0;
+}
+
+static bool sdWriterStart(int fileFd) {
+    gSdWriter.fileFd = fileFd;
+    gSdWriter.writeError = false;
+    gSdWriter.active = false;
+    if (gSdWriter.slotCount < 2 || !gSdWriter.stackBase) {
+        return false;
+    }
+    OSInitMessageQueue(&gSdWriter.workQ, gSdWriter.workMsgs, SD_RING_SLOTS + 2);
+    OSInitMessageQueue(&gSdWriter.freeQ, gSdWriter.freeMsgs, SD_RING_SLOTS + 2);
+    for (int i = 0; i < gSdWriter.slotCount; i++) {
+        OSMessage msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.message = gSdWriter.slots[i];
+        OSSendMessage(&gSdWriter.freeQ, &msg, OS_MESSAGE_FLAGS_NONE);
+    }
+    if (!OSCreateThread(
+            &gSdWriter.thread,
+            sdWriterThreadMain,
+            0,
+            NULL,
+            gSdWriter.stackBase + SD_WRITER_STACK_SIZE,
+            SD_WRITER_STACK_SIZE,
+            16,
+            OS_THREAD_ATTRIB_AFFINITY_CPU2
+        )) {
+        return false;
+    }
+    OSResumeThread(&gSdWriter.thread);
+    gSdWriter.active = true;
+    return true;
+}
+
+static void sdWriterStop() {
+    if (!gSdWriter.active) {
+        return;
+    }
+    OSMessage sentinel;
+    memset(&sentinel, 0, sizeof(sentinel));
+    OSSendMessage(&gSdWriter.workQ, &sentinel, OS_MESSAGE_FLAGS_BLOCKING);
+    OSJoinThread(&gSdWriter.thread, NULL);
+    gSdWriter.active = false;
+}
+
 /* ==================== Direct HTTP Pull (Bypasses ftpiiu_plugin) ==================== */
 
-/* Downloads one WUP file over LAN HTTP with byte-exact Range resume & 15s stall timeout.
+/* Downloads one WUP file over LAN HTTP with byte-exact Range resume, 0x40-aligned 256 KiB
+ * Core-2 async SD writes, and CafeOS TCP window scaling.
  * Returns: 1 = complete, 0 = network/retryable error, -1 = user cancelled, -2 = fatal disk/server error */
 static int pullSingleFileHTTP(
     const ServerConfig *sc,
@@ -1531,11 +1716,12 @@ static int pullSingleFileHTTP(
     int filesTotal,
     uint64_t baseBytesDone,
     uint64_t jobTotalBytes,
-    char *ioBuf,
-    size_t ioBufSize,
     bool *screenStandby,
     OSTime jobStartTime,
     uint64_t *jobTransferredThisRun,
+    OSTime *speedAnchorTime,
+    uint64_t *speedAnchorBytes,
+    uint64_t *smoothSpeedBPS,
     OSTime *lastUiDraw,
     OSTime *lastServerPost
 ) {
@@ -1557,7 +1743,7 @@ static int pullSingleFileHTTP(
     char encPath[384];
     urlEncodeQuery(relPath, encPath, sizeof(encPath));
 
-    int fd = connectNonBlocking(sc->host, sc->port, 5);
+    int fd = connectNonBlockingEx(sc->host, sc->port, 5, true);
     if (fd < 0) {
         return 0;
     }
@@ -1590,7 +1776,7 @@ static int pullSingleFileHTTP(
     int status = 0;
     int64_t contentLen = -1;
     size_t leftoverLen = 0;
-    if (!parseHttpHeaders(fd, 10, &status, &contentLen, ioBuf, ioBufSize, &leftoverLen)) {
+    if (!parseHttpHeaders(fd, 10, &status, &contentLen, gHttpLeftoverBuf, sizeof(gHttpLeftoverBuf), &leftoverLen)) {
         close(fd);
         return 0;
     }
@@ -1605,44 +1791,59 @@ static int pullSingleFileHTTP(
         return (status == 404 || status == 403 || status == 400) ? -2 : 0;
     }
 
-    uint64_t written = 0;
-    FILE *fp = NULL;
+    uint64_t received = 0;
+    int openFlags = O_WRONLY | O_CREAT;
     if (status == 206 && existingSize > 0) {
-        fp = fopen(destPath, "ab");
-        written = existingSize;
+        openFlags |= O_APPEND;
+        received = existingSize;
     } else {
-        fp = fopen(destPath, "wb");
-        written = 0;
+        openFlags |= O_TRUNC;
+        received = 0;
     }
-    if (!fp) {
+    int fileFd = open(destPath, openFlags, 0666);
+    if (fileFd < 0) {
         close(fd);
         return -2;
     }
 
-    /* Flush any body bytes already read alongside HTTP headers */
-    if (leftoverLen > 0) {
-        if (written < expectedSize && leftoverLen > expectedSize - written) {
-            leftoverLen = (size_t)(expectedSize - written);
+    /* Use Core-2 async writer for files larger than one 256 KiB chunk; sync single-buffer for small metadata files */
+    bool useAsync = (expectedSize - received > SD_CHUNK_SIZE) && sdWriterStart(fileFd);
+    uint8_t *curBuf = NULL;
+    size_t curUsed = 0;
+    if (useAsync) {
+        OSMessage msg;
+        OSReceiveMessage(&gSdWriter.freeQ, &msg, OS_MESSAGE_FLAGS_BLOCKING);
+        curBuf = (uint8_t *)msg.message;
+    } else {
+        curBuf = gSdWriter.slots[0];
+    }
+
+    int result = 1;
+
+    /* Copy any body bytes already received alongside HTTP headers into aligned chunk buffer */
+    if (leftoverLen > 0 && received < expectedSize) {
+        if (leftoverLen > expectedSize - received) {
+            leftoverLen = (size_t)(expectedSize - received);
         }
-        if (fwrite(ioBuf, 1, leftoverLen, fp) != leftoverLen) {
-            fclose(fp);
-            close(fd);
-            return -2;
-        }
-        written += leftoverLen;
+        memcpy(curBuf, gHttpLeftoverBuf, leftoverLen);
+        curUsed = leftoverLen;
+        received += leftoverLen;
         *jobTransferredThisRun += leftoverLen;
     }
 
     OSTime lastBtnPoll = 0;
-    while (written < expectedSize) {
+    while (received < expectedSize) {
+        if (useAsync && gSdWriter.writeError) {
+            result = -2;
+            break;
+        }
         if (!WHBProcIsRunning()) {
-            fclose(fp);
-            close(fd);
-            return -1;
+            result = -1;
+            break;
         }
 
         OSTime now = OSGetSystemTime();
-        if (OSTicksToMilliseconds(now - lastBtnPoll) >= 120) {
+        if (OSTicksToMilliseconds(now - lastBtnPoll) >= 150) {
             lastBtnPoll = now;
             uint32_t btns = uiPollButtons();
             if (btns != 0) {
@@ -1650,9 +1851,8 @@ static int pullSingleFileHTTP(
                     uiSetGamePadStandby(false);
                     *screenStandby = false;
                 } else if (btns & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
-                    fclose(fp);
-                    close(fd);
-                    return -1;
+                    result = -1;
+                    break;
                 } else if (btns & VPAD_BUTTON_Y) {
                     *screenStandby = true;
                     uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen standby ON (press any button to wake)");
@@ -1662,33 +1862,76 @@ static int pullSingleFileHTTP(
             }
         }
 
-        size_t want = ioBufSize;
-        if (expectedSize - written < want) {
-            want = (size_t)(expectedSize - written);
+        size_t want = SD_CHUNK_SIZE - curUsed;
+        if (expectedSize - received < want) {
+            want = (size_t)(expectedSize - received);
         }
-        ssize_t n = recvTimeout(fd, ioBuf, want, 15);
+        ssize_t n = recvFast(fd, curBuf + curUsed, want, 15);
         if (n == -3) continue;
         if (n <= 0) {
-            fclose(fp);
-            close(fd);
-            return 0; /* Timeout or disconnect -> retry cleanly with Range */
+            result = 0; /* Timeout or disconnect -> flush partial & resume cleanly with Range */
+            break;
         }
 
-        if (fwrite(ioBuf, 1, (size_t)n, fp) != (size_t)n) {
-            fclose(fp);
-            close(fd);
-            return -2;
-        }
-        written += (size_t)n;
+        curUsed += (size_t)n;
+        received += (size_t)n;
         *jobTransferredThisRun += (size_t)n;
 
-        now = OSGetSystemTime();
-        uint64_t totalDone = baseBytesDone + written;
-        if (totalDone > jobTotalBytes) totalDone = jobTotalBytes;
-        uint64_t elapsedMs = (uint64_t)OSTicksToMilliseconds(now - jobStartTime);
-        uint64_t speedBPS = (elapsedMs >= 500) ? ((*jobTransferredThisRun * 1000ULL) / elapsedMs) : 0;
+        /* Flush only on full 256 KiB aligned boundary (exact zero-copy WUT DMA size) */
+        if (curUsed == SD_CHUNK_SIZE) {
+            if (useAsync) {
+                OSMessage wmsg;
+                memset(&wmsg, 0, sizeof(wmsg));
+                wmsg.message = curBuf;
+                wmsg.args[0] = (uint32_t)curUsed;
+                OSSendMessage(&gSdWriter.workQ, &wmsg, OS_MESSAGE_FLAGS_BLOCKING);
+                curUsed = 0;
+                curBuf = NULL;
 
-        if (!(*screenStandby) && OSTicksToMilliseconds(now - *lastUiDraw) >= 250) {
+                if (received < expectedSize) {
+                    OSMessage fmsg;
+                    OSReceiveMessage(&gSdWriter.freeQ, &fmsg, OS_MESSAGE_FLAGS_BLOCKING);
+                    curBuf = (uint8_t *)fmsg.message;
+                }
+                if (gSdWriter.writeError) {
+                    result = -2;
+                    break;
+                }
+            } else {
+                if (!writeAllFd(fileFd, curBuf, curUsed)) {
+                    result = -2;
+                    break;
+                }
+                curUsed = 0;
+            }
+        }
+
+        now = OSGetSystemTime();
+        uint64_t anchorMs = (uint64_t)OSTicksToMilliseconds(now - *speedAnchorTime);
+        if (anchorMs >= 2000) {
+            uint64_t deltaBytes = *jobTransferredThisRun - *speedAnchorBytes;
+            uint64_t instBPS = (deltaBytes * 1000ULL) / anchorMs;
+            if (*smoothSpeedBPS == 0) {
+                *smoothSpeedBPS = instBPS;
+            } else {
+                *smoothSpeedBPS = (*smoothSpeedBPS * 6ULL + instBPS * 4ULL) / 10ULL;
+            }
+            *speedAnchorTime = now;
+            *speedAnchorBytes = *jobTransferredThisRun;
+        }
+
+        uint64_t speedBPS = *smoothSpeedBPS;
+        if (speedBPS == 0) {
+            uint64_t elapsedMs = (uint64_t)OSTicksToMilliseconds(now - jobStartTime);
+            if (elapsedMs >= 500) {
+                speedBPS = (*jobTransferredThisRun * 1000ULL) / elapsedMs;
+            }
+        }
+
+        uint64_t totalDone = baseBytesDone + received;
+        if (totalDone > jobTotalBytes) totalDone = jobTotalBytes;
+
+        if (!(*screenStandby) && OSTicksToMilliseconds(now - *lastUiDraw) >= 1000) {
             *lastUiDraw = now;
             int pct = jobTotalBytes > 0 ? (int)((totalDone * 100ULL) / jobTotalBytes) : 0;
             if (pct > 100) pct = 100;
@@ -1697,7 +1940,7 @@ static int pullSingleFileHTTP(
             formatHumanBytes(jobTotalBytes, totStr, sizeof(totStr));
             snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
             if (speedBPS > 0) {
-                snprintf(rightStr, sizeof(rightStr), "%s / %s  (%.1f MB/s)", doneStr, totStr, (double)speedBPS / (1024.0 * 1024.0));
+                snprintf(rightStr, sizeof(rightStr), "%s / %s  (%.2f MB/s)", doneStr, totStr, (double)speedBPS / (1024.0 * 1024.0));
             } else {
                 snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
             }
@@ -1707,15 +1950,42 @@ static int pullSingleFileHTTP(
             uiPresent(&gUi);
         }
 
-        if (OSTicksToMilliseconds(now - *lastServerPost) >= 1500) {
+        if (OSTicksToMilliseconds(now - *lastServerPost) >= 4000) {
             *lastServerPost = now;
             reportSyncPullProgress(sc, jobId, "transferring", fileIdx, filesTotal, relPath, totalDone, jobTotalBytes, speedBPS, "");
         }
     }
 
-    fclose(fp);
+    /* Flush any trailing partial bytes so Range resume never loses buffered data */
+    if (curBuf != NULL && curUsed > 0) {
+        if (useAsync) {
+            if (!gSdWriter.writeError) {
+                OSMessage wmsg;
+                memset(&wmsg, 0, sizeof(wmsg));
+                wmsg.message = curBuf;
+                wmsg.args[0] = (uint32_t)curUsed;
+                OSSendMessage(&gSdWriter.workQ, &wmsg, OS_MESSAGE_FLAGS_BLOCKING);
+            }
+        } else if (result != -2) {
+            if (!writeAllFd(fileFd, curBuf, curUsed)) {
+                result = -2;
+            }
+        }
+    }
+
+    if (useAsync) {
+        sdWriterStop();
+        if (gSdWriter.writeError && result == 1) {
+            result = -2;
+        }
+    }
+
+    close(fileFd);
     close(fd);
 
+    if (result != 1) {
+        return result;
+    }
     if (stat(destPath, &st) != 0 || (uint64_t)st.st_size != expectedSize) {
         return 0;
     }
@@ -1751,9 +2021,8 @@ static int runDirectHttpPullJob(
         return 0;
     }
 
-    char *ioBuf = (char *)malloc(HTTP_BUF_SIZE);
-    if (!ioBuf) {
-        reportSyncPullProgress(sc, pull->job_id, "requeue", 0, pull->file_count, "", 0, pull->total_bytes, 0, "Wii U out of memory allocating HTTP buffer");
+    if (!sdWriterAlloc()) {
+        reportSyncPullProgress(sc, pull->job_id, "requeue", 0, pull->file_count, "", 0, pull->total_bytes, 0, "Wii U out of memory allocating SD write ring");
         return 0;
     }
 
@@ -1761,10 +2030,13 @@ static int runDirectHttpPullJob(
     uiSetTask(&gUi, "DIRECT HTTP SYNC", pull->title_name, "Connecting directly to server (FTP bypassed)...", UI_TONE_INFO);
     uiSetProgress(&gUi, 0, "0%", "Starting...");
     uiSetFooter(&gUi, "[Y] Screen Off  |  [B / HOME] Pause & Exit", "Direct HTTP Pull");
-    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Pulling %s (%d files) over LAN HTTP", pull->title_name, pull->file_count);
+    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Pulling %s (%d files) over Direct HTTP (%dx256KB async)", pull->title_name, pull->file_count, gSdWriter.slotCount);
     uiPresent(&gUi);
 
     OSTime jobStartTime = OSGetSystemTime();
+    OSTime speedAnchorTime = jobStartTime;
+    uint64_t speedAnchorBytes = 0;
+    uint64_t smoothSpeedBPS = 0;
     OSTime lastUiDraw = 0;
     OSTime lastServerPost = 0;
     uint64_t completedBytes = 0;
@@ -1780,7 +2052,8 @@ static int runDirectHttpPullJob(
             res = pullSingleFileHTTP(
                 sc, pull->job_id, pull->title_name, fe->rel_path, destFile, fe->size,
                 i, pull->file_count, completedBytes, pull->total_bytes,
-                ioBuf, HTTP_BUF_SIZE, screenStandby, jobStartTime, &transferredThisRun,
+                screenStandby, jobStartTime, &transferredThisRun,
+                &speedAnchorTime, &speedAnchorBytes, &smoothSpeedBPS,
                 &lastUiDraw, &lastServerPost
             );
             if (res == 1 || res == -1 || res == -2) {
@@ -1800,13 +2073,13 @@ static int runDirectHttpPullJob(
         }
 
         if (res == -1) {
-            free(ioBuf);
+            sdWriterFree();
             reportSyncPullProgress(sc, pull->job_id, "requeue", i, pull->file_count, fe->rel_path, completedBytes, pull->total_bytes, 0, "Paused on Wii U - will auto-resume");
             *userExited = true;
             return 0;
         }
         if (res != 1) {
-            free(ioBuf);
+            sdWriterFree();
             char errBuf[160];
             snprintf(errBuf, sizeof(errBuf), "HTTP pull interrupted on %s - re-queued", fe->rel_path);
             uiAddLog(&gUi, UI_TONE_WARN, "WARN", "%s", errBuf);
@@ -1822,13 +2095,17 @@ static int runDirectHttpPullJob(
             formatHumanBytes(completedBytes, doneStr, sizeof(doneStr));
             formatHumanBytes(pull->total_bytes, totStr, sizeof(totStr));
             snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
-            snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
+            if (smoothSpeedBPS > 0) {
+                snprintf(rightStr, sizeof(rightStr), "%s / %s  (%.2f MB/s)", doneStr, totStr, (double)smoothSpeedBPS / (1024.0 * 1024.0));
+            } else {
+                snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
+            }
             uiSetProgress(&gUi, pct, pctStr, rightStr);
             uiPresent(&gUi);
         }
     }
 
-    free(ioBuf);
+    sdWriterFree();
     refreshStorageCards(fsa, usbPath, -1);
     uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "HTTP Pull complete & verified: %s", pull->title_name);
     reportSyncPullProgress(sc, pull->job_id, "transferred", pull->file_count, pull->file_count, "verified", pull->total_bytes, pull->total_bytes, 0, "");
