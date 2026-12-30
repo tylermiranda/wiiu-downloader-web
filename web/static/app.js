@@ -632,9 +632,11 @@ function renderLiveState() {
   const txt = $("wiiuStatusText");
   const activeFTP = library.find((item) => item.ftp_status === "transferring");
   const activeInstall = library.find((item) => item.install_status === "installing");
+  const isHTTP = Boolean(worker.sync_pull_active);
+  const syncProto = isHTTP ? "HTTP" : "FTP";
 
   led.className = "led";
-  if (!worker.worker_alive) {
+  if (!worker.worker_alive && !isHTTP) {
     led.classList.add("led-warn");
     txt.textContent = "Worker offline";
   } else if (activeInstall) {
@@ -645,7 +647,10 @@ function renderLiveState() {
     const pct = activeFTP.ftp_bytes_total > 0 ? Math.round((activeFTP.ftp_bytes_done / activeFTP.ftp_bytes_total) * 100) : 0;
     const spd = formatSpeed(activeFTP.ftp_speed_bps);
     led.classList.add("led-active");
-    txt.textContent = `FTP ${pct}%${spd ? " · " + spd : ""}`;
+    txt.textContent = `${syncProto} ${pct}%${spd ? " · " + spd : ""}`;
+  } else if (isHTTP) {
+    led.classList.add("led-online");
+    txt.textContent = "Wii U HTTP Sync";
   } else if (worker.wiiu_online) {
     led.classList.add("led-online");
     txt.textContent = "Wii U Online";
@@ -683,7 +688,7 @@ function renderLiveState() {
     const pct = activeFTP.ftp_bytes_total > 0 ? Math.round((activeFTP.ftp_bytes_done / activeFTP.ftp_bytes_total) * 100) : 0;
     stripItems.push(`
       <div class="live-item">
-        <span class="live-tag live-tag-ftp">Wii U FTP</span>
+        <span class="live-tag live-tag-ftp">Wii U ${syncProto}</span>
         <span class="live-title">${escapeHtml(activeFTP.name)}</span>
         <div class="live-bar"><div class="live-bar-fill is-ftp" style="width:${pct}%"></div></div>
         <span class="live-stats">${pct}% · ${activeFTP.ftp_files_done}/${activeFTP.ftp_files_total} files ${formatSpeed(activeFTP.ftp_speed_bps)}</span>
@@ -798,7 +803,9 @@ function renderLibraryView(library, worker) {
   const banner = $("workerBanner");
   const host = state.settings?.ftp_host || "";
   const remoteDir = state.settings?.ftp_remote_dir || "/fs/vol/external01/install";
-  const ledClass = !worker.worker_alive ? "led-warn" : worker.wiiu_online ? "led-online" : "led-offline";
+  const isHTTP = Boolean(worker.sync_pull_active);
+  const syncProto = isHTTP ? "HTTP" : "FTP";
+  const ledClass = !worker.worker_alive && !isHTTP ? "led-warn" : (worker.wiiu_online || isHTTP) ? "led-online" : "led-offline";
 
   const rightBadges = [];
   if (worker.usb_total_bytes > 0) {
@@ -807,20 +814,23 @@ function renderLibraryView(library, worker) {
   } else if (worker.usb_free_bytes > 0) {
     rightBadges.push(`<button type="button" class="badge badge-ok storage-pill-link" data-jump-storage="1" title="Open Storage Manager">USB Free: ${formatBytes(worker.usb_free_bytes)}</button>`);
   }
-  if (worker.wiiu_online && worker.on_wiiu_menu) {
+  if (isHTTP) {
+    rightBadges.push(`<span class="badge badge-ok">Direct HTTP Sync</span>`);
+  } else if (worker.wiiu_online && worker.on_wiiu_menu) {
     rightBadges.push(`<span class="badge badge-game">On Wii U Menu</span>`);
   }
   rightBadges.push(`<span class="mono">${worker.worker_alive ? "Worker Active" : "Worker Disconnected"}</span>`);
+
+  const bannerSubtitle = isHTTP
+    ? `Direct HTTP Pull · Keep-Awake Sync Mode (FTP bypassed)${worker.last_seen_at ? ` · Last seen ${formatRelTime(worker.last_seen_at)}` : ""}`
+    : `Target: <code>${host ? `${escapeHtml(host)}:${state.settings?.ftp_port || 21}${escapeHtml(remoteDir)}` : "Not configured yet"}</code>${worker.last_seen_at ? ` · Last seen ${formatRelTime(worker.last_seen_at)}` : ""}`;
 
   banner.innerHTML = `
     <div class="worker-banner-left">
       <span class="led ${ledClass}"></span>
       <div>
-        <div class="title-name">${escapeHtml(worker.status_message || "FTP worker idle")}</div>
-        <div class="form-hint">
-          Target: <code>${host ? `${escapeHtml(host)}:${state.settings?.ftp_port || 21}${escapeHtml(remoteDir)}` : "Not configured yet"}</code>
-          ${worker.last_seen_at ? ` · Last seen ${formatRelTime(worker.last_seen_at)}` : ""}
-        </div>
+        <div class="title-name">${escapeHtml(worker.status_message || "Wii U sync idle")}</div>
+        <div class="form-hint">${bannerSubtitle}</div>
       </div>
     </div>
     <div class="worker-banner-right">${rightBadges.join("")}</div>
@@ -888,10 +898,10 @@ function renderLibraryView(library, worker) {
     let ftpBadge = `<span class="badge badge-muted">Not queued for Wii U</span>`;
     let ftpBar = "";
     if (item.ftp_status === "queued") {
-      ftpBadge = `<span class="badge badge-warn">Queued for SD FTP</span>`;
+      ftpBadge = `<span class="badge badge-warn">Queued for SD ${syncProto}</span>`;
     } else if (item.ftp_status === "transferring") {
       const pct = item.ftp_bytes_total > 0 ? Math.min(100, Math.round((item.ftp_bytes_done / item.ftp_bytes_total) * 100)) : 0;
-      ftpBadge = `<span class="badge badge-game">FTP to SD ${pct}% · ${item.ftp_files_done}/${item.ftp_files_total}</span>`;
+      ftpBadge = `<span class="badge badge-game">${syncProto} to SD ${pct}% · ${item.ftp_files_done}/${item.ftp_files_total}</span>`;
       ftpBar = `
         <div class="progress-track" style="max-width:420px;margin:8px 0 2px;">
           <div class="progress-fill is-ok" style="width:${pct}%"></div>
@@ -903,7 +913,7 @@ function renderLibraryView(library, worker) {
     } else if (item.ftp_status === "transferred") {
       ftpBadge = `<span class="badge badge-ok">On SD · ${formatRelTime(item.ftp_transferred_at)}</span>`;
     } else if (item.ftp_status === "failed") {
-      ftpBadge = `<span class="badge badge-danger">FTP Failed</span>`;
+      ftpBadge = `<span class="badge badge-danger">${syncProto} Failed</span>`;
     }
 
     let installBadge = "";
@@ -931,7 +941,7 @@ function renderLibraryView(library, worker) {
     const confirming = state.confirmDeleteId === item.id;
     const isStaged = (Boolean(item.staged_on_sd) && item.ftp_status !== "transferring") || (item.ftp_status === "transferred" && item.install_status !== "installed");
     const canInstallNow = isStaged && item.ftp_status !== "transferring" && item.install_status !== "installing";
-    const sendLabel = item.ftp_status === "transferred" || item.staged_on_sd ? "Re-send to SD" : item.ftp_status === "failed" ? "Retry FTP" : "Send to Wii U";
+    const sendLabel = item.ftp_status === "transferred" || item.staged_on_sd ? "Re-send to SD" : item.ftp_status === "failed" ? "Retry Sync" : "Send to Wii U";
     const sendDisabled = !item.wup_exists || item.ftp_status === "transferring" || item.ftp_status === "queued" || item.install_status === "installing";
 
     return `
@@ -2366,7 +2376,7 @@ function bindEvents() {
     if (ftpBtn) {
       try {
         await api(`/api/library/${ftpBtn.dataset.libFtp}/ftp`, { method: "POST" });
-        toast("Queued for Wii U FTP worker", "ok");
+        toast(state.live?.worker?.sync_pull_active ? "Queued for Wii U HTTP sync" : "Queued for Wii U sync", "ok");
       } catch (err) { toast(err.message, "err"); }
       return;
     }

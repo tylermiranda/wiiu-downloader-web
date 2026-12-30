@@ -1,4 +1,4 @@
-const CACHE_NAME = "wiiu-dl-shell-v6";
+const CACHE_NAME = "wiiu-dl-shell-v7";
 const APP_SHELL = [
   "/",
   "/styles.css",
