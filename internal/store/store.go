@@ -1101,6 +1101,19 @@ func (s *Store) UpdateFTPProgress(id int64, filesDone, filesTotal int, currentFi
 	return err
 }
 
+// UpdateDirectHTTPSyncProgress records live telemetry from WiiUAutoInstaller's Direct HTTP Pull
+// and heals status=queued -> transferring (clearing any stale FTP error) if a server/worker restart happened mid-pull.
+func (s *Store) UpdateDirectHTTPSyncProgress(id int64, filesDone, filesTotal int, currentFile string, bytesDone, bytesTotal, speedBPS int64) error {
+	_, err := s.db.Exec(`
+		UPDATE ftp_jobs
+		SET status = CASE WHEN status = ? THEN ? ELSE status END,
+		    files_done = ?, files_total = ?, current_file = ?, bytes_done = ?, bytes_total = ?, speed_bps = ?,
+		    last_error = '', updated_at = ?
+		WHERE id = ? AND status IN (?, ?)
+	`, FTPStatusQueued, FTPStatusTransferring, filesDone, filesTotal, currentFile, bytesDone, bytesTotal, speedBPS, nowISO(), id, FTPStatusQueued, FTPStatusTransferring)
+	return err
+}
+
 func (s *Store) CompleteFTPJob(id int64, filesTotal int, bytesTotal int64, queueAutoInstall ...bool) error {
 	now := nowISO()
 	instStatus := InstallStatusNone
@@ -1510,6 +1523,12 @@ func (s *Store) IsSyncPullActive(window time.Duration) bool {
 		return false
 	}
 	return time.Since(t) < window
+}
+
+// SetSyncPullSeenAtForTest overrides sync_pull_seen_at for deterministic unit tests.
+func (s *Store) SetSyncPullSeenAtForTest(t time.Time) error {
+	_, err := s.db.Exec(`UPDATE worker_state SET sync_pull_seen_at = ? WHERE id = 1`, t.UTC().Format(time.RFC3339))
+	return err
 }
 
 // HasActiveDownloadJobs returns true if any NUS download is queued, downloading, decrypting, or paused.

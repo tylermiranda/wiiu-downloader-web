@@ -150,3 +150,113 @@ func TestDirectHTTPSyncPullLifecycle(t *testing.T) {
 		t.Fatalf("expected transferred+installing, got status=%s install=%s", doneJob.Status, doneJob.InstallStatus)
 	}
 }
+
+func TestInstallAndStorageReportExtendSyncPullHeartbeat(t *testing.T) {
+	tmp := t.TempDir()
+	dlDir := filepath.Join(tmp, "dl")
+	st, err := store.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cat, _ := catalog.New(filepath.Join(tmp, "cat"))
+	pushSvc, _ := push.NewService(st)
+	mgr := downloader.NewManager(st, cat, dlDir, nil)
+	srv := NewServer(st, cat, mgr, pushSvc, tmp, dlDir, RuntimeConfig{ServerName: "Homelab", Version: "1.1.4"})
+	h := srv.Handler()
+
+	job, err := st.EnqueueFTPJob(store.EnqueueFTPInput{
+		DownloadJobID: 31,
+		TitleID:       "0005000010128F00",
+		TitleName:     "Sonic Lost World",
+		LocalPath:     filepath.Join(dlDir, "wup", "Sonic"),
+		RemoteFolder:  "SONIC LOST WORLD [0005000010128F00]",
+		FilesTotal:    1,
+		BytesTotal:    1000,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueFTPJob: %v", err)
+	}
+
+	// 1. One-shot wiiload install (no prior Direct HTTP Sync) must NOT falsely activate SyncPullActive.
+	instReq, _ := json.Marshal(map[string]any{
+		"ftp_job_id":    job.ID,
+		"remote_folder": job.RemoteFolder,
+		"status":        "installing",
+		"bytes_done":    500,
+		"bytes_total":   1000,
+	})
+	recOneShot := httptest.NewRecorder()
+	h.ServeHTTP(recOneShot, httptest.NewRequest(http.MethodPost, "/api/install/report", bytes.NewReader(instReq)))
+	if recOneShot.Code != http.StatusOK {
+		t.Fatalf("install report status = %d", recOneShot.Code)
+	}
+	if st.IsSyncPullActive(35 * time.Second) {
+		t.Fatalf("one-shot wiiload install report must NOT activate SyncPullActive")
+	}
+
+	// 2. When Direct HTTP Sync was active (e.g. finished pulling 45s ago, now installing for 10 min),
+	// install reports and storage reports MUST refresh sync_pull_seen_at so wiiu-ftp-worker stays stood down!
+	if err := st.TouchSyncPullHeartbeat(0, "Installing Sonic"); err != nil {
+		t.Fatalf("TouchSyncPullHeartbeat: %v", err)
+	}
+	// Backdate sync_pull_seen_at to 50s ago (>35s FTP stand-down window, <2m install-heartbeat window).
+	if err := st.SetSyncPullSeenAtForTest(time.Now().UTC().Add(-50 * time.Second)); err != nil {
+		t.Fatalf("SetSyncPullSeenAtForTest: %v", err)
+	}
+	if st.IsSyncPullActive(35 * time.Second) {
+		t.Fatalf("sanity check: expected 50s-old heartbeat to be outside 35s window")
+	}
+
+	recInst := httptest.NewRecorder()
+	h.ServeHTTP(recInst, httptest.NewRequest(http.MethodPost, "/api/install/report", bytes.NewReader(instReq)))
+	if recInst.Code != http.StatusOK {
+		t.Fatalf("install report during HTTP Sync failed: %d", recInst.Code)
+	}
+	if !st.IsSyncPullActive(35 * time.Second) {
+		t.Fatalf("expected /api/install/report during Keep-Awake Sync to refresh sync_pull_seen_at")
+	}
+
+	if err := st.SetSyncPullSeenAtForTest(time.Now().UTC().Add(-50 * time.Second)); err != nil {
+		t.Fatalf("SetSyncPullSeenAtForTest: %v", err)
+	}
+	storReq, _ := json.Marshal(map[string]any{
+		"trigger":         "install",
+		"usb_total_bytes": 500000000000,
+		"usb_free_bytes":  280000000000,
+		"sd_total_bytes":  125000000000,
+		"sd_free_bytes":   100000000000,
+		"titles":          []any{},
+	})
+	recStor := httptest.NewRecorder()
+	h.ServeHTTP(recStor, httptest.NewRequest(http.MethodPost, "/api/storage/report", bytes.NewReader(storReq)))
+	if recStor.Code != http.StatusOK {
+		t.Fatalf("storage report status = %d", recStor.Code)
+	}
+	if !st.IsSyncPullActive(35 * time.Second) {
+		t.Fatalf("expected /api/storage/report during Keep-Awake Sync to refresh sync_pull_seen_at")
+	}
+
+	// 3. Direct HTTP Pull progress POST must restore status=transferring and clear stale last_error
+	// (e.g. after a container restart reset transferring -> queued mid-pull).
+	_ = st.RequeueFTPJob(job.ID, "stale error")
+	progReq, _ := json.Marshal(map[string]any{
+		"status":       "transferring",
+		"files_done":   1,
+		"files_total":  2,
+		"current_file": "0000000E.app",
+		"bytes_done":   500,
+		"bytes_total":  1000,
+		"speed_bps":    1300000,
+	})
+	recProg := httptest.NewRecorder()
+	h.ServeHTTP(recProg, httptest.NewRequest(http.MethodPost, "/api/sync/jobs/1/progress", bytes.NewReader(progReq)))
+	if recProg.Code != http.StatusOK {
+		t.Fatalf("sync progress status = %d", recProg.Code)
+	}
+	got, _ := st.GetFTPJob(job.ID)
+	if got.Status != store.FTPStatusTransferring || got.LastError != "" {
+		t.Fatalf("expected transferring with empty error after live HTTP Pull progress, got status=%s err=%q", got.Status, got.LastError)
+	}
+}

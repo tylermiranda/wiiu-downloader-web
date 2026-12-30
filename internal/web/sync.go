@@ -450,7 +450,7 @@ func (s *Server) handleSyncJobProgress(w http.ResponseWriter, r *http.Request) {
 	cfg, _ := s.store.GetSettings()
 	switch strings.ToLower(strings.TrimSpace(req.Status)) {
 	case "transferring":
-		_ = s.store.UpdateFTPProgress(job.ID, req.FilesDone, req.FilesTotal, req.CurrentFile, req.BytesDone, req.BytesTotal, req.SpeedBPS)
+		_ = s.store.UpdateDirectHTTPSyncProgress(job.ID, req.FilesDone, req.FilesTotal, req.CurrentFile, req.BytesDone, req.BytesTotal, req.SpeedBPS)
 		_ = s.store.TouchSyncPullHeartbeat(job.ID, fmt.Sprintf("HTTP Syncing %s (%s)", job.TitleName, req.CurrentFile))
 	case "transferred":
 		filesTotal := req.FilesTotal

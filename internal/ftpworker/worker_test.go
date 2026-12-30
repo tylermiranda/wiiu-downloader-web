@@ -1330,3 +1330,64 @@ func TestFTPWorkerStallWatchdogAndBusyBackoff(t *testing.T) {
 		t.Fatalf("expected stalled job cleanly re-queued with stall reason, got status=%s err=%q", got.Status, got.LastError)
 	}
 }
+
+func TestFTPWorkerDoesNotReuseAbortedConnOnSyncPullHandoff(t *testing.T) {
+	tmp := t.TempDir()
+	sdRoot := filepath.Join(tmp, "wiiu_sd")
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/external01/install"), 0o755)
+
+	srv := startMiniFTP(t, sdRoot)
+	host, port := srv.Addr()
+	srv.mu.Lock()
+	srv.storChunkDelay = 120 * time.Millisecond
+	srv.mu.Unlock()
+
+	st, err := store.Open(filepath.Join(tmp, "wiiu.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := store.DefaultSettings()
+	cfg.FTPHost = host
+	cfg.FTPPort = port
+	_ = st.SaveSettings(cfg)
+
+	dlDir := filepath.Join(tmp, "dl")
+	gameDir := filepath.Join(dlDir, "wup", "Mario Luigi [00050000101A2200]")
+	_ = os.MkdirAll(gameDir, 0o755)
+	_ = os.WriteFile(filepath.Join(gameDir, "00000004.app"), bytes.Repeat([]byte("M"), 512*1024), 0o644)
+
+	job, err := st.EnqueueFTPJob(store.EnqueueFTPInput{
+		DownloadJobID: 32,
+		TitleID:       "00050000101A2200",
+		TitleName:     "Mario & Luigi: Partners in Time",
+		LocalPath:     gameDir,
+		RemoteFolder:  "Mario Luigi [00050000101A2200]",
+		FilesTotal:    1,
+		BytesTotal:    512 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueFTPJob: %v", err)
+	}
+
+	// Simulate WiiUAutoInstaller resuming Direct HTTP Pull right after FTP started uploading.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = st.TouchSyncPullHeartbeat(33, "HTTP Syncing Mario Sports Mix")
+	}()
+
+	w := New(st, dlDir)
+	_ = w.runTransferBatch(context.Background(), cfg)
+
+	got, err := st.GetFTPJob(job.ID)
+	if err != nil {
+		t.Fatalf("GetFTPJob: %v", err)
+	}
+	if got.Status != store.FTPStatusQueued {
+		t.Fatalf("expected job cleanly re-queued for Direct HTTP Pull, got status=%s err=%q", got.Status, got.LastError)
+	}
+	if strings.Contains(got.LastError, "closed network connection") || strings.Contains(got.LastError, "creating folder") || got.LastError != "" {
+		t.Fatalf("expected clean empty error on Direct HTTP Pull handoff (no reuse of aborted conn), got err=%q", got.LastError)
+	}
+}

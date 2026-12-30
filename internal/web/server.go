@@ -1071,6 +1071,18 @@ func (s *Server) handleInstallReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Keep Direct HTTP Sync heartbeat alive across multi-minute USB installs so wiiu-ftp-worker
+	// never wakes up during the 1-2s gap between install completion and the next /api/sync/next poll.
+	if s.store.IsSyncPullActive(2 * time.Minute) {
+		syncMsg := fmt.Sprintf("Installing %s to Wii U USB (Direct HTTP Sync)...", titleLabel)
+		if req.Status == store.InstallStatusInstalled {
+			syncMsg = fmt.Sprintf("Installed %s to Wii U USB (Direct HTTP Sync)", titleLabel)
+		} else if req.Status == store.InstallStatusFailed {
+			syncMsg = fmt.Sprintf("USB install error on %s (Direct HTTP Sync)", titleLabel)
+		}
+		_ = s.store.TouchSyncPullHeartbeat(0, syncMsg)
+	}
+
 	if req.Status == store.InstallStatusInstalled && prevStatus != store.InstallStatusInstalled {
 		_ = s.store.EnqueueNotification("install_done", "Installed to Wii U USB", fmt.Sprintf("%s is installed on your Wii U USB drive and ready to play.", titleLabel), fmt.Sprintf("inst-%d-%s", req.FTPJobID, req.RemoteFolder), "/#library")
 		if s.pushSvc != nil {
@@ -1378,6 +1390,9 @@ func (s *Server) handleStorageReport(w http.ResponseWriter, r *http.Request) {
 	}
 	if lowAlerted && s.pushSvc != nil {
 		s.pushSvc.Notify()
+	}
+	if s.store.IsSyncPullActive(2 * time.Minute) {
+		_ = s.store.TouchSyncPullHeartbeat(0, "Wii U storage synced (Direct HTTP Sync)")
 	}
 	log.Printf("[wiiu-web] storage report: trigger=%s usb_free=%d/%d sd_free=%d/%d usb_titles=%d",
 		snap.Trigger, snap.USBFreeBytes, snap.USBTotalBytes, snap.SDFreeBytes, snap.SDTotalBytes, snap.USBTitleCount)

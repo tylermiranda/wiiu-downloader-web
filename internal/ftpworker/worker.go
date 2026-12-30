@@ -368,6 +368,15 @@ func (t *ftpConnTracker) AbortAll() {
 	}
 }
 
+func (t *ftpConnTracker) IsAborted() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.aborted
+}
+
 type trackedConn struct {
 	net.Conn
 	tracker *ftpConnTracker
@@ -1380,7 +1389,7 @@ func (w *Worker) runTransferBatch(ctx context.Context, cfg store.Settings) bool 
 	_ = w.store.UpdateWorkerHeartbeat(true, 0, "Wii U online — checking transfer queue", true)
 
 	for {
-		if ctx.Err() != nil || w.hasPendingInteractiveRequest() {
+		if ctx.Err() != nil || w.hasPendingInteractiveRequest() || w.store.IsSyncPullActive(35*time.Second) || tracker.IsAborted() {
 			return true
 		}
 
@@ -1412,7 +1421,7 @@ func (w *Worker) runTransferBatch(ctx context.Context, cfg store.Settings) bool 
 		if !stillOnline {
 			return false
 		}
-		if w.hasPendingInteractiveRequest() {
+		if w.hasPendingInteractiveRequest() || w.store.IsSyncPullActive(35*time.Second) || tracker.IsAborted() {
 			return true
 		}
 		w.scanStagedFolders(conn, effectiveRemoteBase(cfg))
@@ -1474,6 +1483,10 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 	_ = w.store.UpdateFTPProgress(job.ID, 0, len(files), "Preparing folder...", 0, totalBytes, 0)
 
 	if err := ensureRemoteDir(conn, remoteTitleDir); err != nil {
+		if tracker.IsAborted() || w.store.IsSyncPullActive(35*time.Second) {
+			_ = w.store.RequeueFTPJob(job.ID, "")
+			return true
+		}
 		if isConnectionError(err) {
 			_ = w.store.RequeueFTPJob(job.ID, fmt.Sprintf("Wii U disconnected while creating folder: %v", err))
 			_ = w.store.UpdateWorkerHeartbeat(false, 0, "Wii U disconnected — will auto-resume", true)
@@ -1489,6 +1502,11 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 			_ = w.store.RequeueFTPJob(job.ID, "FTP worker restarting — will resume")
 			return false
 		}
+		if w.store.IsSyncPullActive(35 * time.Second) {
+			_ = w.store.RequeueFTPJob(job.ID, "")
+			log.Printf("[ftp-worker] job #%d handed off to Direct HTTP Pull (%d/%d files done)", job.ID, idx, len(files))
+			return true
+		}
 		if w.hasPendingInteractiveRequest() {
 			_ = w.store.RequeueFTPJob(job.ID, "Paused for interactive Wii U action — will auto-resume")
 			log.Printf("[ftp-worker] job #%d yielding to interactive request (%d/%d files done)", job.ID, idx, len(files))
@@ -1503,6 +1521,10 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 		remoteFile := remoteTitleDir + "/" + filepath.ToSlash(f.relPath)
 		if parentDir := path.Dir(remoteFile); parentDir != remoteTitleDir {
 			if err := ensureRemoteDir(conn, parentDir); err != nil {
+				if tracker.IsAborted() || w.store.IsSyncPullActive(35*time.Second) {
+					_ = w.store.RequeueFTPJob(job.ID, "")
+					return true
+				}
 				if isConnectionError(err) {
 					_ = w.store.RequeueFTPJob(job.ID, fmt.Sprintf("Wii U offline mid-transfer (%d/%d files) — will auto-resume", idx, len(files)))
 					_ = w.store.UpdateWorkerHeartbeat(false, 0, "Wii U went offline — will auto-resume", true)
@@ -1523,8 +1545,13 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 
 		if err := w.uploadOneFile(ctx, conn, tracker, job, f, idx, len(files), completedBytes, totalBytes, remoteFile); err != nil {
 			if errors.Is(err, errInteractivePreempt) {
-				_ = w.store.RequeueFTPJob(job.ID, "Paused for interactive Wii U action — will auto-resume")
-				log.Printf("[ftp-worker] job #%d yielded mid-file (%s) for interactive request", job.ID, f.relPath)
+				if w.store.IsSyncPullActive(35 * time.Second) {
+					_ = w.store.RequeueFTPJob(job.ID, "")
+					log.Printf("[ftp-worker] job #%d handed off mid-file (%s) to Direct HTTP Pull", job.ID, f.relPath)
+				} else {
+					_ = w.store.RequeueFTPJob(job.ID, "Paused for interactive Wii U action — will auto-resume")
+					log.Printf("[ftp-worker] job #%d yielded mid-file (%s) for interactive request", job.ID, f.relPath)
+				}
 				return true
 			}
 			if errors.Is(err, errTransferStalled) {

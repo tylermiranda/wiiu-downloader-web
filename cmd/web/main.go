@@ -33,7 +33,7 @@ func main() {
 		PublicHTTPSURL:       os.Getenv("PUBLIC_HTTPS_URL"),
 		DownloadsDisplayPath: envOr("DOWNLOADS_DISPLAY_PATH", "/downloads/wup"),
 		DefaultCallbackURL:   os.Getenv("CALLBACK_URL"),
-		Version:              envOr("APP_VERSION", "1.1.3"),
+		Version:              envOr("APP_VERSION", "1.1.4"),
 	}
 
 	dbPath := filepath.Join(dataDir, "wiiu-downloader.db")
