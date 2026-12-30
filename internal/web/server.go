@@ -234,6 +234,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/wiiu/install-sd", s.handleInstallSDFolders)
 	s.mux.HandleFunc("POST /api/wiiu/clean-sd-junk", s.handleCleanSDJunk)
 
+	// Direct HTTP Pull Sync (Keep-Awake Sync Mode — bypasses ftpiiu_plugin)
+	s.mux.HandleFunc("GET /api/sync/next", s.handleSyncNext)
+	s.mux.HandleFunc("GET /api/sync/jobs/{id}/file", s.handleSyncJobFile)
+	s.mux.HandleFunc("POST /api/sync/jobs/{id}/progress", s.handleSyncJobProgress)
+
 	// 3-Tier Storage Tracking & Management
 	s.mux.HandleFunc("GET /api/storage", s.handleGetStorage)
 	s.mux.HandleFunc("GET /api/storage/history", s.handleGetStorageHistory)

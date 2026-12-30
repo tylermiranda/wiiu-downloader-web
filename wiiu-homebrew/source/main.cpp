@@ -7,13 +7,15 @@
  *      and USB/SD storage telemetry to the server, and exits cleanly to Wii U Menu.
  *   2. Manual launch from Wii U Menu (no manifest on startup):
  *      Enters Keep-Awake Sync Mode — pauses Auto Power-Down (IMDisableAPD) without
- *      modifying System Settings, keeps Aroma's ftpiiu_plugin running for long FTP
- *      queues, automatically executes manifests as games finish uploading, supports
- *      GamePad screen standby ([Y]), optional auto-exit after queue finishes ([X]),
- *      and instant return to Wii U Menu ([B] / [HOME]).
+ *      modifying System Settings, pulls queued WUP titles directly from wiiu-web
+ *      over LAN HTTP (with Range resume, bypassing ftpiiu_plugin completely),
+ *      installs each title straight to USB storage, cleans SD staging, supports
+ *      GamePad screen standby ([Y]), smart auto-exit once downloads & queue finish
+ *      ([X]), and instant return to Wii U Menu ([B] / [HOME]).
  */
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -47,6 +49,7 @@
 #define MANIFEST_PATH        "fs:/vol/external01/install/.wiiu-autoinstall.cfg"
 #define RESULT_PATH          "fs:/vol/external01/install/.wiiu-autoinstall-result.cfg"
 #define SYNC_AWAKE_PATH      "fs:/vol/external01/wiiu/apps/.wiiu-sync-awake"
+#define SERVER_CFG_PATH      "fs:/vol/external01/wiiu/apps/.wiiu-downloader-server.cfg"
 #define MCP_SD_INSTALL_ROOT  "/vol/app_sd/install"
 #define SD_FSA_PATH          "/vol/external01"
 #define USB1_PATH            "/vol/storage_usb01"
@@ -54,7 +57,15 @@
 
 #define MAX_JOBS 64
 #define MAX_USB_TITLES 2048
+#define MAX_PULL_FILES 512
+#define HTTP_BUF_SIZE (64 * 1024)
 #define AUTO_EXIT_QUIET_SECS 300
+
+typedef struct {
+    char server_name[64];
+    char host[128];
+    int port;
+} ServerConfig;
 
 typedef struct {
     int64_t job_id;
@@ -80,6 +91,26 @@ typedef struct {
     int uninstall_count;
     UninstallJob uninstalls[MAX_JOBS];
 } Manifest;
+
+typedef struct {
+    char rel_path[192];
+    uint64_t size;
+} PullFileEntry;
+
+typedef struct {
+    char action[24];
+    char server_name[64];
+    bool downloads_active;
+    int64_t job_id;
+    char remote_folder[256];
+    char title_name[256];
+    bool delete_sd;
+    bool auto_install;
+    uint64_t total_bytes;
+    int file_count;
+    PullFileEntry *files;
+    Manifest manifest;
+} SyncNextResp;
 
 typedef struct {
     volatile bool processing;
@@ -200,6 +231,23 @@ static void jsonEscape(const char *in, char *out, size_t outSize) {
     out[j] = '\0';
 }
 
+static void urlEncodeQuery(const char *in, char *out, size_t outSize) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t j = 0;
+    for (size_t i = 0; in && in[i] && j + 1 < outSize; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+            out[j++] = (char)c;
+        } else {
+            if (j + 3 >= outSize) break;
+            out[j++] = '%';
+            out[j++] = hex[(c >> 4) & 0x0F];
+            out[j++] = hex[c & 0x0F];
+        }
+    }
+    out[j] = '\0';
+}
+
 static bool isAllowedTitleHigh(uint32_t tidHigh) {
     return tidHigh == 0x00050000 ||
            tidHigh == 0x0005000E ||
@@ -225,7 +273,92 @@ static void formatHumanBytes(uint64_t bytes, char *out, size_t outSize) {
     }
 }
 
-/* Sends all bytes on a non-blocking TCP socket with bounded select() waits. */
+static void mkdirsForDir(const char *dirPath) {
+    char tmp[512];
+    copyBounded(tmp, sizeof(tmp), dirPath);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    /* Skip "fs:/vol/external01" prefix */
+    char *start = strstr(tmp, "/external01/");
+    if (!start) {
+        mkdir(tmp, 0777);
+        return;
+    }
+    char *p = start + strlen("/external01/");
+    for (; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0777);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0777);
+}
+
+static void mkdirsForFile(const char *filePath) {
+    char tmp[512];
+    copyBounded(tmp, sizeof(tmp), filePath);
+    char *slash = strrchr(tmp, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdirsForDir(tmp);
+    }
+}
+
+/* ==================== Non-Blocking LAN HTTP Client ==================== */
+
+static int connectNonBlocking(const char *host, int port, int timeoutSec) {
+    if (!host || !host[0] || port <= 0) {
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    struct timeval tv;
+    tv.tv_sec = timeoutSec;
+    tv.tv_usec = 0;
+    if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    int soErr = 0;
+    socklen_t soLen = sizeof(soErr);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static bool sendAllNonBlocking(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -233,7 +366,7 @@ static bool sendAllNonBlocking(int fd, const char *buf, size_t len) {
         FD_ZERO(&wfds);
         FD_SET(fd, &wfds);
         struct timeval tv;
-        tv.tv_sec = 4;
+        tv.tv_sec = 5;
         tv.tv_usec = 0;
         if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
             return false;
@@ -253,51 +386,88 @@ static bool sendAllNonBlocking(int fd, const char *buf, size_t len) {
     return true;
 }
 
-/* Best-effort LAN HTTP/1.1 POST back to wiiu-web server. */
-static bool postJsonToServer(const Manifest *m, const char *endpointPath, const char *body, size_t bodyLen) {
-    if (!m->callback_host[0] || m->callback_port <= 0 || !body) {
-        return false;
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) {
-        return false;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)m->callback_port);
-    if (inet_pton(AF_INET, m->callback_host, &addr.sin_addr) != 1) {
-        close(fd);
-        return false;
-    }
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc != 0 && errno != EINPROGRESS) {
-        close(fd);
-        return false;
-    }
-
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(fd, &wfds);
+static ssize_t recvTimeout(int fd, void *buf, size_t cap, int timeoutSec) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
     struct timeval tv;
-    tv.tv_sec = 3;
+    tv.tv_sec = timeoutSec;
     tv.tv_usec = 0;
-    if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
-        close(fd);
+    int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+    if (sel <= 0) {
+        return -2; /* timeout */
+    }
+    ssize_t n = recv(fd, buf, cap, 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return -3; /* retryable */
+    }
+    return n;
+}
+
+static bool parseHttpHeaders(
+    int fd,
+    int timeoutSec,
+    int *outStatus,
+    int64_t *outContentLength,
+    char *leftoverBuf,
+    size_t leftoverCap,
+    size_t *outLeftoverLen
+) {
+    *outStatus = 0;
+    *outContentLength = -1;
+    *outLeftoverLen = 0;
+
+    char hdr[4096];
+    size_t hlen = 0;
+    char *sep = NULL;
+
+    while (hlen + 1 < sizeof(hdr)) {
+        ssize_t n = recvTimeout(fd, hdr + hlen, sizeof(hdr) - 1 - hlen, timeoutSec);
+        if (n == -3) continue;
+        if (n <= 0) return false;
+        hlen += (size_t)n;
+        hdr[hlen] = '\0';
+        sep = strstr(hdr, "\r\n\r\n");
+        if (sep) break;
+    }
+    if (!sep) return false;
+
+    /* Status line: HTTP/1.x 200 OK */
+    char *sp = strchr(hdr, ' ');
+    if (!sp) return false;
+    *outStatus = atoi(sp + 1);
+
+    /* Case-insensitive Content-Length scan */
+    *sep = '\0';
+    char *line = strstr(hdr, "\r\n");
+    while (line) {
+        line += 2;
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            const char *val = line + 15;
+            while (*val == ' ' || *val == '\t') val++;
+            *outContentLength = strtoll(val, NULL, 10);
+            break;
+        }
+        line = strstr(line, "\r\n");
+    }
+
+    size_t bodyStart = (size_t)((sep + 4) - hdr);
+    if (hlen > bodyStart) {
+        size_t extra = hlen - bodyStart;
+        if (extra > leftoverCap) extra = leftoverCap;
+        memcpy(leftoverBuf, hdr + bodyStart, extra);
+        *outLeftoverLen = extra;
+    }
+    return true;
+}
+
+static bool postJsonHost(const char *host, int port, const char *endpointPath, const char *body, size_t bodyLen) {
+    if (!host || !host[0] || port <= 0 || !body) {
         return false;
     }
-    int soErr = 0;
-    socklen_t soLen = sizeof(soErr);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
-        close(fd);
+
+    int fd = connectNonBlocking(host, port, 3);
+    if (fd < 0) {
         return false;
     }
 
@@ -309,27 +479,76 @@ static bool postJsonToServer(const Manifest *m, const char *endpointPath, const 
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n",
-        endpointPath, m->callback_host, m->callback_port, bodyLen
+        endpointPath, host, port, bodyLen
     );
     bool ok = false;
     if (headerLen > 0 && headerLen < (int)sizeof(header)) {
         if (sendAllNonBlocking(fd, header, (size_t)headerLen) &&
             sendAllNonBlocking(fd, body, bodyLen)) {
             ok = true;
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(fd, &rfds);
-            struct timeval rtv;
-            rtv.tv_sec = 2;
-            rtv.tv_usec = 0;
-            if (select(fd + 1, &rfds, NULL, NULL, &rtv) > 0) {
-                char drain[256];
-                recv(fd, drain, sizeof(drain), 0);
-            }
+            char drain[256];
+            (void)recvTimeout(fd, drain, sizeof(drain), 2);
         }
     }
     close(fd);
     return ok;
+}
+
+static bool postJsonToServer(const Manifest *m, const char *endpointPath, const char *body, size_t bodyLen) {
+    return postJsonHost(m->callback_host, m->callback_port, endpointPath, body, bodyLen);
+}
+
+static bool httpGetText(const ServerConfig *sc, const char *endpointPath, char *outBuf, size_t outCap) {
+    if (!sc || !sc->host[0] || sc->port <= 0 || !outBuf || outCap < 16) {
+        return false;
+    }
+
+    int fd = connectNonBlocking(sc->host, sc->port, 4);
+    if (fd < 0) {
+        return false;
+    }
+
+    char req[512];
+    int reqLen = snprintf(
+        req, sizeof(req),
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s:%d\r\n"
+        "Connection: close\r\n\r\n",
+        endpointPath, sc->host, sc->port
+    );
+    if (reqLen <= 0 || reqLen >= (int)sizeof(req) || !sendAllNonBlocking(fd, req, (size_t)reqLen)) {
+        close(fd);
+        return false;
+    }
+
+    int status = 0;
+    int64_t contentLen = -1;
+    size_t got = 0;
+    if (!parseHttpHeaders(fd, 5, &status, &contentLen, outBuf, outCap - 1, &got) || status != 200) {
+        close(fd);
+        return false;
+    }
+
+    while (got + 1 < outCap) {
+        if (contentLen >= 0 && (int64_t)got >= contentLen) {
+            break;
+        }
+        size_t want = outCap - 1 - got;
+        if (contentLen >= 0 && (size_t)(contentLen - (int64_t)got) < want) {
+            want = (size_t)(contentLen - (int64_t)got);
+        }
+        ssize_t n = recvTimeout(fd, outBuf + got, want, 6);
+        if (n == -3) continue;
+        if (n == 0) break;
+        if (n < 0) {
+            close(fd);
+            return false;
+        }
+        got += (size_t)n;
+    }
+    outBuf[got] = '\0';
+    close(fd);
+    return got > 0;
 }
 
 static void reportToServer(
@@ -361,6 +580,40 @@ static void reportToServer(
     }
 }
 
+static void reportSyncPullProgress(
+    const ServerConfig *sc,
+    int64_t jobId,
+    const char *status,
+    int filesDone,
+    int filesTotal,
+    const char *currentFile,
+    uint64_t bytesDone,
+    uint64_t bytesTotal,
+    uint64_t speedBPS,
+    const char *errMsg
+) {
+    char escFile[256];
+    char escErr[256];
+    jsonEscape(currentFile ? currentFile : "", escFile, sizeof(escFile));
+    jsonEscape(errMsg ? errMsg : "", escErr, sizeof(escErr));
+
+    char endpoint[96];
+    snprintf(endpoint, sizeof(endpoint), "/api/sync/jobs/%lld/progress", (long long)jobId);
+
+    char body[1024];
+    int bodyLen = snprintf(
+        body, sizeof(body),
+        "{\"status\":\"%s\",\"files_done\":%d,\"files_total\":%d,\"current_file\":\"%s\","
+        "\"bytes_done\":%llu,\"bytes_total\":%llu,\"speed_bps\":%llu,\"error\":\"%s\"}",
+        status, filesDone, filesTotal, escFile,
+        (unsigned long long)bytesDone, (unsigned long long)bytesTotal,
+        (unsigned long long)speedBPS, escErr
+    );
+    if (bodyLen > 0 && bodyLen < (int)sizeof(body)) {
+        postJsonHost(sc->host, sc->port, endpoint, body, (size_t)bodyLen);
+    }
+}
+
 static void appendResultFile(int64_t jobId, const char *folder, const char *status, const char *errMsg) {
     FILE *f = fopen(RESULT_PATH, "a");
     if (!f) {
@@ -380,6 +633,40 @@ static void writeSyncAwakeMarker(bool active) {
         fprintf(f, "sync_awake=1\n");
         fclose(f);
     }
+}
+
+static bool loadServerConfig(ServerConfig *sc) {
+    memset(sc, 0, sizeof(*sc));
+    FILE *f = fopen(SERVER_CFG_PATH, "r");
+    if (!f) {
+        return false;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        trimLine(line);
+        if (!line[0] || line[0] == '#') continue;
+        if (strncmp(line, "server_name=", 12) == 0) {
+            copyBounded(sc->server_name, sizeof(sc->server_name), line + 12);
+        } else if (strncmp(line, "callback_host=", 14) == 0) {
+            copyBounded(sc->host, sizeof(sc->host), line + 14);
+        } else if (strncmp(line, "callback_port=", 14) == 0) {
+            sc->port = atoi(line + 14);
+        }
+    }
+    fclose(f);
+    return sc->host[0] != '\0' && sc->port > 0;
+}
+
+static void saveServerConfig(const char *serverName, const char *host, int port) {
+    if (!host || !host[0] || port <= 0) return;
+    FILE *f = fopen(SERVER_CFG_PATH, "w");
+    if (!f) return;
+    if (serverName && serverName[0]) {
+        fprintf(f, "server_name=%s\n", serverName);
+    }
+    fprintf(f, "callback_host=%s\n", host);
+    fprintf(f, "callback_port=%d\n", port);
+    fclose(f);
 }
 
 static bool fsaDirExists(FSAClientHandle fsa, const char *path) {
@@ -459,6 +746,54 @@ static void removeDirRecursive(const char *dirPath) {
     rmdir(dirPath);
 }
 
+static void parseManifestLine(Manifest *m, char *line) {
+    if (strncmp(line, "mode=", 5) == 0) {
+        copyBounded(m->mode, sizeof(m->mode), line + 5);
+    } else if (strncmp(line, "server_name=", 12) == 0) {
+        copyBounded(m->server_name, sizeof(m->server_name), line + 12);
+    } else if (strncmp(line, "trigger_label=", 14) == 0) {
+        copyBounded(m->trigger_label, sizeof(m->trigger_label), line + 14);
+    } else if (strncmp(line, "callback_host=", 14) == 0) {
+        copyBounded(m->callback_host, sizeof(m->callback_host), line + 14);
+    } else if (strncmp(line, "callback_port=", 14) == 0) {
+        m->callback_port = atoi(line + 14);
+    } else if (strncmp(line, "delete_sd=", 10) == 0) {
+        m->delete_sd = (strcmp(line + 10, "1") == 0 || strcmp(line + 10, "true") == 0);
+    } else if (strncmp(line, "job=", 4) == 0 && m->job_count < MAX_JOBS) {
+        char *p = line + 4;
+        char *bar1 = strchr(p, '|');
+        if (!bar1) return;
+        *bar1 = '\0';
+        char *folder = bar1 + 1;
+        char *bar2 = strchr(folder, '|');
+        const char *name = folder;
+        if (bar2) {
+            *bar2 = '\0';
+            name = bar2 + 1;
+        }
+        InstallJob *j = &m->jobs[m->job_count++];
+        j->job_id = strtoll(p, NULL, 10);
+        copyBounded(j->folder, sizeof(j->folder), folder);
+        copyBounded(j->name, sizeof(j->name), name);
+    } else if (strncmp(line, "uninstall=", 10) == 0 && m->uninstall_count < MAX_JOBS) {
+        char *p = line + 10;
+        char *bar1 = strchr(p, '|');
+        if (!bar1) return;
+        *bar1 = '\0';
+        char *path = bar1 + 1;
+        char *bar2 = strchr(path, '|');
+        const char *name = p;
+        if (bar2) {
+            *bar2 = '\0';
+            name = bar2 + 1;
+        }
+        UninstallJob *u = &m->uninstalls[m->uninstall_count++];
+        u->title_id = strtoull(p, NULL, 16);
+        copyBounded(u->path, sizeof(u->path), path);
+        copyBounded(u->name, sizeof(u->name), name);
+    }
+}
+
 static bool loadManifest(Manifest *m, bool requireEndMarker) {
     memset(m, 0, sizeof(*m));
     copyBounded(m->mode, sizeof(m->mode), "install");
@@ -479,57 +814,15 @@ static bool loadManifest(Manifest *m, bool requireEndMarker) {
             break;
         }
         if (line[0] == '#') continue;
-
-        if (strncmp(line, "mode=", 5) == 0) {
-            copyBounded(m->mode, sizeof(m->mode), line + 5);
-        } else if (strncmp(line, "server_name=", 12) == 0) {
-            copyBounded(m->server_name, sizeof(m->server_name), line + 12);
-        } else if (strncmp(line, "trigger_label=", 14) == 0) {
-            copyBounded(m->trigger_label, sizeof(m->trigger_label), line + 14);
-        } else if (strncmp(line, "callback_host=", 14) == 0) {
-            copyBounded(m->callback_host, sizeof(m->callback_host), line + 14);
-        } else if (strncmp(line, "callback_port=", 14) == 0) {
-            m->callback_port = atoi(line + 14);
-        } else if (strncmp(line, "delete_sd=", 10) == 0) {
-            m->delete_sd = (strcmp(line + 10, "1") == 0 || strcmp(line + 10, "true") == 0);
-        } else if (strncmp(line, "job=", 4) == 0 && m->job_count < MAX_JOBS) {
-            char *p = line + 4;
-            char *bar1 = strchr(p, '|');
-            if (!bar1) continue;
-            *bar1 = '\0';
-            char *folder = bar1 + 1;
-            char *bar2 = strchr(folder, '|');
-            const char *name = folder;
-            if (bar2) {
-                *bar2 = '\0';
-                name = bar2 + 1;
-            }
-            InstallJob *j = &m->jobs[m->job_count++];
-            j->job_id = strtoll(p, NULL, 10);
-            copyBounded(j->folder, sizeof(j->folder), folder);
-            copyBounded(j->name, sizeof(j->name), name);
-        } else if (strncmp(line, "uninstall=", 10) == 0 && m->uninstall_count < MAX_JOBS) {
-            char *p = line + 10;
-            char *bar1 = strchr(p, '|');
-            if (!bar1) continue;
-            *bar1 = '\0';
-            char *path = bar1 + 1;
-            char *bar2 = strchr(path, '|');
-            const char *name = p;
-            if (bar2) {
-                *bar2 = '\0';
-                name = bar2 + 1;
-            }
-            UninstallJob *u = &m->uninstalls[m->uninstall_count++];
-            u->title_id = strtoull(p, NULL, 16);
-            copyBounded(u->path, sizeof(u->path), path);
-            copyBounded(u->name, sizeof(u->name), name);
-        }
+        parseManifestLine(m, line);
     }
     fclose(f);
 
     if (requireEndMarker && !sawEnd) {
         return false;
+    }
+    if (m->callback_host[0] && m->callback_port > 0) {
+        saveServerConfig(m->server_name, m->callback_host, m->callback_port);
     }
     if (strcmp(m->mode, "scan") == 0) {
         return true;
@@ -538,6 +831,80 @@ static bool loadManifest(Manifest *m, bool requireEndMarker) {
         return m->uninstall_count > 0;
     }
     return m->job_count > 0;
+}
+
+static bool parseSyncNextResponse(char *raw, const ServerConfig *sc, SyncNextResp *out) {
+    memset(out, 0, sizeof(*out));
+    copyBounded(out->manifest.mode, sizeof(out->manifest.mode), "install");
+    copyBounded(out->manifest.callback_host, sizeof(out->manifest.callback_host), sc->host);
+    out->manifest.callback_port = sc->port;
+    copyBounded(out->manifest.server_name, sizeof(out->manifest.server_name), sc->server_name);
+    out->manifest.delete_sd = true;
+    out->delete_sd = true;
+    out->auto_install = true;
+
+    bool sawEnd = false;
+    char *cursor = raw;
+    while (cursor && *cursor) {
+        char *nl = strchr(cursor, '\n');
+        if (nl) *nl = '\0';
+        trimLine(cursor);
+        if (strcmp(cursor, "#END") == 0) {
+            sawEnd = true;
+            break;
+        }
+        if (cursor[0] && cursor[0] != '#') {
+            if (strncmp(cursor, "action=", 7) == 0) {
+                copyBounded(out->action, sizeof(out->action), cursor + 7);
+                if (strcmp(out->action, "scan") == 0 || strcmp(out->action, "uninstall") == 0 || strcmp(out->action, "install") == 0) {
+                    copyBounded(out->manifest.mode, sizeof(out->manifest.mode), out->action);
+                }
+            } else if (strncmp(cursor, "downloads_active=", 17) == 0) {
+                out->downloads_active = (strcmp(cursor + 17, "1") == 0);
+            } else if (strncmp(cursor, "job_id=", 7) == 0) {
+                out->job_id = strtoll(cursor + 7, NULL, 10);
+            } else if (strncmp(cursor, "remote_folder=", 14) == 0) {
+                copyBounded(out->remote_folder, sizeof(out->remote_folder), cursor + 14);
+            } else if (strncmp(cursor, "title_name=", 11) == 0) {
+                copyBounded(out->title_name, sizeof(out->title_name), cursor + 11);
+            } else if (strncmp(cursor, "auto_install=", 13) == 0) {
+                out->auto_install = (strcmp(cursor + 13, "1") == 0 || strcmp(cursor + 13, "true") == 0);
+            } else if (strncmp(cursor, "total_bytes=", 12) == 0) {
+                out->total_bytes = strtoull(cursor + 12, NULL, 10);
+            } else if (strncmp(cursor, "file=", 5) == 0) {
+                if (!out->files) {
+                    out->files = (PullFileEntry *)calloc(MAX_PULL_FILES, sizeof(PullFileEntry));
+                }
+                if (out->files && out->file_count < MAX_PULL_FILES) {
+                    char *p = cursor + 5;
+                    char *bar = strchr(p, '|');
+                    if (bar) {
+                        *bar = '\0';
+                        PullFileEntry *fe = &out->files[out->file_count++];
+                        copyBounded(fe->rel_path, sizeof(fe->rel_path), p);
+                        fe->size = strtoull(bar + 1, NULL, 10);
+                    }
+                }
+            } else {
+                if (strncmp(cursor, "server_name=", 12) == 0) {
+                    copyBounded(out->server_name, sizeof(out->server_name), cursor + 12);
+                } else if (strncmp(cursor, "delete_sd=", 10) == 0) {
+                    out->delete_sd = (strcmp(cursor + 10, "1") == 0 || strcmp(cursor + 10, "true") == 0);
+                }
+                parseManifestLine(&out->manifest, cursor);
+            }
+        }
+        if (!nl) break;
+        cursor = nl + 1;
+    }
+    return sawEnd && out->action[0] != '\0';
+}
+
+static void freeSyncNextResp(SyncNextResp *r) {
+    if (r && r->files) {
+        free(r->files);
+        r->files = NULL;
+    }
 }
 
 static const char *describeMCPError(uint32_t code) {
@@ -867,7 +1234,7 @@ static int executeManifest(FSAClientHandle fsa, const char *usbPath, int usbTarg
         return done;
     }
 
-    /* mode=install: bind-mount SD to /vol/app_sd only during install so FTPiiU stays conflict-free when idle */
+    /* mode=install: bind-mount SD to /vol/app_sd only during install */
     bool sdMounted = false;
     if (FSAMount(fsa, SD_FSA_PATH, "/vol/app_sd", FSA_MOUNT_FLAG_BIND_MOUNT, NULL, 0) == FS_ERROR_OK) {
         sdMounted = true;
@@ -1144,11 +1511,353 @@ static int executeManifest(FSAClientHandle fsa, const char *usbPath, int usbTarg
     return succeeded;
 }
 
+/* ==================== Direct HTTP Pull (Bypasses ftpiiu_plugin) ==================== */
+
+/* Downloads one WUP file over LAN HTTP with byte-exact Range resume & 15s stall timeout.
+ * Returns: 1 = complete, 0 = network/retryable error, -1 = user cancelled, -2 = fatal disk/server error */
+static int pullSingleFileHTTP(
+    const ServerConfig *sc,
+    int64_t jobId,
+    const char *titleName,
+    const char *relPath,
+    const char *destPath,
+    uint64_t expectedSize,
+    int fileIdx,
+    int filesTotal,
+    uint64_t baseBytesDone,
+    uint64_t jobTotalBytes,
+    char *ioBuf,
+    size_t ioBufSize,
+    bool *screenStandby,
+    OSTime jobStartTime,
+    uint64_t *jobTransferredThisRun,
+    OSTime *lastUiDraw,
+    OSTime *lastServerPost
+) {
+    uint64_t existingSize = 0;
+    struct stat st;
+    if (stat(destPath, &st) == 0 && S_ISREG(st.st_mode)) {
+        if ((uint64_t)st.st_size == expectedSize) {
+            return 1; /* Already verified on SD! */
+        }
+        if ((uint64_t)st.st_size < expectedSize) {
+            existingSize = (uint64_t)st.st_size;
+        } else {
+            unlink(destPath);
+        }
+    }
+
+    mkdirsForFile(destPath);
+
+    char encPath[384];
+    urlEncodeQuery(relPath, encPath, sizeof(encPath));
+
+    int fd = connectNonBlocking(sc->host, sc->port, 5);
+    if (fd < 0) {
+        return 0;
+    }
+
+    char req[768];
+    int reqLen = 0;
+    if (existingSize > 0) {
+        reqLen = snprintf(
+            req, sizeof(req),
+            "GET /api/sync/jobs/%lld/file?path=%s HTTP/1.1\r\n"
+            "Host: %s:%d\r\n"
+            "Range: bytes=%llu-\r\n"
+            "Connection: close\r\n\r\n",
+            (long long)jobId, encPath, sc->host, sc->port, (unsigned long long)existingSize
+        );
+    } else {
+        reqLen = snprintf(
+            req, sizeof(req),
+            "GET /api/sync/jobs/%lld/file?path=%s HTTP/1.1\r\n"
+            "Host: %s:%d\r\n"
+            "Connection: close\r\n\r\n",
+            (long long)jobId, encPath, sc->host, sc->port
+        );
+    }
+    if (reqLen <= 0 || reqLen >= (int)sizeof(req) || !sendAllNonBlocking(fd, req, (size_t)reqLen)) {
+        close(fd);
+        return 0;
+    }
+
+    int status = 0;
+    int64_t contentLen = -1;
+    size_t leftoverLen = 0;
+    if (!parseHttpHeaders(fd, 10, &status, &contentLen, ioBuf, ioBufSize, &leftoverLen)) {
+        close(fd);
+        return 0;
+    }
+
+    if (status == 409) {
+        /* Job cancelled on server */
+        close(fd);
+        return -1;
+    }
+    if (status != 200 && status != 206) {
+        close(fd);
+        return (status == 404 || status == 403 || status == 400) ? -2 : 0;
+    }
+
+    uint64_t written = 0;
+    FILE *fp = NULL;
+    if (status == 206 && existingSize > 0) {
+        fp = fopen(destPath, "ab");
+        written = existingSize;
+    } else {
+        fp = fopen(destPath, "wb");
+        written = 0;
+    }
+    if (!fp) {
+        close(fd);
+        return -2;
+    }
+
+    /* Flush any body bytes already read alongside HTTP headers */
+    if (leftoverLen > 0) {
+        if (written < expectedSize && leftoverLen > expectedSize - written) {
+            leftoverLen = (size_t)(expectedSize - written);
+        }
+        if (fwrite(ioBuf, 1, leftoverLen, fp) != leftoverLen) {
+            fclose(fp);
+            close(fd);
+            return -2;
+        }
+        written += leftoverLen;
+        *jobTransferredThisRun += leftoverLen;
+    }
+
+    OSTime lastBtnPoll = 0;
+    while (written < expectedSize) {
+        if (!WHBProcIsRunning()) {
+            fclose(fp);
+            close(fd);
+            return -1;
+        }
+
+        OSTime now = OSGetSystemTime();
+        if (OSTicksToMilliseconds(now - lastBtnPoll) >= 120) {
+            lastBtnPoll = now;
+            uint32_t btns = uiPollButtons();
+            if (btns != 0) {
+                if (*screenStandby) {
+                    uiSetGamePadStandby(false);
+                    *screenStandby = false;
+                } else if (btns & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+                    fclose(fp);
+                    close(fd);
+                    return -1;
+                } else if (btns & VPAD_BUTTON_Y) {
+                    *screenStandby = true;
+                    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen standby ON (press any button to wake)");
+                    uiPresent(&gUi);
+                    uiSetGamePadStandby(true);
+                }
+            }
+        }
+
+        size_t want = ioBufSize;
+        if (expectedSize - written < want) {
+            want = (size_t)(expectedSize - written);
+        }
+        ssize_t n = recvTimeout(fd, ioBuf, want, 15);
+        if (n == -3) continue;
+        if (n <= 0) {
+            fclose(fp);
+            close(fd);
+            return 0; /* Timeout or disconnect -> retry cleanly with Range */
+        }
+
+        if (fwrite(ioBuf, 1, (size_t)n, fp) != (size_t)n) {
+            fclose(fp);
+            close(fd);
+            return -2;
+        }
+        written += (size_t)n;
+        *jobTransferredThisRun += (size_t)n;
+
+        now = OSGetSystemTime();
+        uint64_t totalDone = baseBytesDone + written;
+        if (totalDone > jobTotalBytes) totalDone = jobTotalBytes;
+        uint64_t elapsedMs = (uint64_t)OSTicksToMilliseconds(now - jobStartTime);
+        uint64_t speedBPS = (elapsedMs >= 500) ? ((*jobTransferredThisRun * 1000ULL) / elapsedMs) : 0;
+
+        if (!(*screenStandby) && OSTicksToMilliseconds(now - *lastUiDraw) >= 250) {
+            *lastUiDraw = now;
+            int pct = jobTotalBytes > 0 ? (int)((totalDone * 100ULL) / jobTotalBytes) : 0;
+            if (pct > 100) pct = 100;
+            char pctStr[16], doneStr[24], totStr[24], rightStr[64], statusStr[144];
+            formatHumanBytes(totalDone, doneStr, sizeof(doneStr));
+            formatHumanBytes(jobTotalBytes, totStr, sizeof(totStr));
+            snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
+            if (speedBPS > 0) {
+                snprintf(rightStr, sizeof(rightStr), "%s / %s  (%.1f MB/s)", doneStr, totStr, (double)speedBPS / (1024.0 * 1024.0));
+            } else {
+                snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
+            }
+            snprintf(statusStr, sizeof(statusStr), "HTTP Pull [%d/%d]: %s", fileIdx + 1, filesTotal, relPath);
+            uiSetTask(&gUi, "DIRECT HTTP SYNC", titleName, statusStr, UI_TONE_INFO);
+            uiSetProgress(&gUi, pct, pctStr, rightStr);
+            uiPresent(&gUi);
+        }
+
+        if (OSTicksToMilliseconds(now - *lastServerPost) >= 1500) {
+            *lastServerPost = now;
+            reportSyncPullProgress(sc, jobId, "transferring", fileIdx, filesTotal, relPath, totalDone, jobTotalBytes, speedBPS, "");
+        }
+    }
+
+    fclose(fp);
+    close(fd);
+
+    if (stat(destPath, &st) != 0 || (uint64_t)st.st_size != expectedSize) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Executes a full Direct HTTP Pull + immediate USB install. Returns titles installed (0 or 1). */
+static int runDirectHttpPullJob(
+    FSAClientHandle fsa,
+    const char *usbPath,
+    int usbTarget,
+    const ServerConfig *sc,
+    const SyncNextResp *pull,
+    bool *screenStandby,
+    bool *userExited
+) {
+    char destDir[512];
+    snprintf(destDir, sizeof(destDir), "%s/%s", SD_POSIX_INSTALL_DIR, pull->remote_folder);
+    mkdirsForDir(destDir);
+
+    /* Check SD free space accounting for already-downloaded bytes on SD */
+    uint64_t alreadyOnSD = posixDirSize(destDir);
+    uint64_t remainingNeed = pull->total_bytes > alreadyOnSD ? (pull->total_bytes - alreadyOnSD) : 0;
+    uint64_t sdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
+    if (sdFree > 0 && remainingNeed + (64ULL * 1024 * 1024) > sdFree) {
+        char errBuf[160];
+        snprintf(errBuf, sizeof(errBuf), "Not enough SD free space for %s (need %.1f GB, have %.1f GB)",
+                 pull->title_name, (double)remainingNeed / (1024.0 * 1024.0 * 1024.0),
+                 (double)sdFree / (1024.0 * 1024.0 * 1024.0));
+        uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "%s", errBuf);
+        reportSyncPullProgress(sc, pull->job_id, "failed", 0, pull->file_count, "", 0, pull->total_bytes, 0, errBuf);
+        uiPresent(&gUi);
+        return 0;
+    }
+
+    char *ioBuf = (char *)malloc(HTTP_BUF_SIZE);
+    if (!ioBuf) {
+        reportSyncPullProgress(sc, pull->job_id, "requeue", 0, pull->file_count, "", 0, pull->total_bytes, 0, "Wii U out of memory allocating HTTP buffer");
+        return 0;
+    }
+
+    uiSetMode(&gUi, "HTTP PULL", UI_TONE_INFO);
+    uiSetTask(&gUi, "DIRECT HTTP SYNC", pull->title_name, "Connecting directly to server (FTP bypassed)...", UI_TONE_INFO);
+    uiSetProgress(&gUi, 0, "0%", "Starting...");
+    uiSetFooter(&gUi, "[Y] Screen Off  |  [B / HOME] Pause & Exit", "Direct HTTP Pull");
+    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Pulling %s (%d files) over LAN HTTP", pull->title_name, pull->file_count);
+    uiPresent(&gUi);
+
+    OSTime jobStartTime = OSGetSystemTime();
+    OSTime lastUiDraw = 0;
+    OSTime lastServerPost = 0;
+    uint64_t completedBytes = 0;
+    uint64_t transferredThisRun = 0;
+
+    for (int i = 0; i < pull->file_count; i++) {
+        const PullFileEntry *fe = &pull->files[i];
+        char destFile[512];
+        snprintf(destFile, sizeof(destFile), "%s/%s", destDir, fe->rel_path);
+
+        int res = 0;
+        for (int attempt = 1; attempt <= 6; attempt++) {
+            res = pullSingleFileHTTP(
+                sc, pull->job_id, pull->title_name, fe->rel_path, destFile, fe->size,
+                i, pull->file_count, completedBytes, pull->total_bytes,
+                ioBuf, HTTP_BUF_SIZE, screenStandby, jobStartTime, &transferredThisRun,
+                &lastUiDraw, &lastServerPost
+            );
+            if (res == 1 || res == -1 || res == -2) {
+                break;
+            }
+            uiAddLog(&gUi, UI_TONE_WARN, "WARN", "Wi-Fi blip on %s - resuming (%d/6)...", fe->rel_path, attempt);
+            if (!(*screenStandby)) uiPresent(&gUi);
+            for (int w = 0; w < 30 && WHBProcIsRunning(); w++) {
+                uint32_t b = uiPollButtons();
+                if (b & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+                    res = -1;
+                    break;
+                }
+                OSSleepTicks(OSMillisecondsToTicks(100));
+            }
+            if (res == -1) break;
+        }
+
+        if (res == -1) {
+            free(ioBuf);
+            reportSyncPullProgress(sc, pull->job_id, "requeue", i, pull->file_count, fe->rel_path, completedBytes, pull->total_bytes, 0, "Paused on Wii U - will auto-resume");
+            *userExited = true;
+            return 0;
+        }
+        if (res != 1) {
+            free(ioBuf);
+            char errBuf[160];
+            snprintf(errBuf, sizeof(errBuf), "HTTP pull interrupted on %s - re-queued", fe->rel_path);
+            uiAddLog(&gUi, UI_TONE_WARN, "WARN", "%s", errBuf);
+            reportSyncPullProgress(sc, pull->job_id, res == -2 ? "failed" : "requeue", i, pull->file_count, fe->rel_path, completedBytes, pull->total_bytes, 0, errBuf);
+            if (!(*screenStandby)) uiPresent(&gUi);
+            return 0;
+        }
+
+        completedBytes += fe->size;
+        if (!(*screenStandby)) {
+            int pct = pull->total_bytes > 0 ? (int)((completedBytes * 100ULL) / pull->total_bytes) : 100;
+            char pctStr[16], doneStr[24], totStr[24], rightStr[64];
+            formatHumanBytes(completedBytes, doneStr, sizeof(doneStr));
+            formatHumanBytes(pull->total_bytes, totStr, sizeof(totStr));
+            snprintf(pctStr, sizeof(pctStr), "%d%%", pct);
+            snprintf(rightStr, sizeof(rightStr), "%s / %s", doneStr, totStr);
+            uiSetProgress(&gUi, pct, pctStr, rightStr);
+            uiPresent(&gUi);
+        }
+    }
+
+    free(ioBuf);
+    refreshStorageCards(fsa, usbPath, -1);
+    uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "HTTP Pull complete & verified: %s", pull->title_name);
+    reportSyncPullProgress(sc, pull->job_id, "transferred", pull->file_count, pull->file_count, "verified", pull->total_bytes, pull->total_bytes, 0, "");
+    if (!(*screenStandby)) uiPresent(&gUi);
+
+    if (!pull->auto_install) {
+        return 1;
+    }
+
+    /* Immediately install straight to USB HDD with zero wait or wiiload relaunch! */
+    Manifest m;
+    memset(&m, 0, sizeof(m));
+    copyBounded(m.mode, sizeof(m.mode), "install");
+    copyBounded(m.server_name, sizeof(m.server_name), sc->server_name);
+    copyBounded(m.callback_host, sizeof(m.callback_host), sc->host);
+    m.callback_port = sc->port;
+    m.delete_sd = pull->delete_sd;
+    m.job_count = 1;
+    m.jobs[0].job_id = pull->job_id;
+    copyBounded(m.jobs[0].folder, sizeof(m.jobs[0].folder), pull->remote_folder);
+    copyBounded(m.jobs[0].name, sizeof(m.jobs[0].name), pull->title_name);
+
+    return executeManifest(fsa, usbPath, usbTarget, &m, true);
+}
+
+/* ==================== Keep-Awake Sync Mode ==================== */
+
 static void renderKeepAwakeScreen(
     uint64_t elapsedSecs,
     int sessionCompleted,
     bool autoExitAfterQueue,
-    bool receivingFTP,
+    bool directHttpReady,
+    bool httpConnected,
+    bool downloadsActive,
     uint64_t quietSecs
 ) {
     unsigned int hrs = (unsigned int)(elapsedSecs / 3600ULL);
@@ -1163,12 +1872,18 @@ static void renderKeepAwakeScreen(
     }
 
     char statusBuf[144];
-    if (receivingFTP) {
-        snprintf(statusBuf, sizeof(statusBuf), "Receiving FTP upload on SD... (Auto Power-Down paused)");
-    } else if (autoExitAfterQueue && sessionCompleted > 0) {
-        int rem = AUTO_EXIT_QUIET_SECS - (int)quietSecs;
-        if (rem < 0) rem = 0;
-        snprintf(statusBuf, sizeof(statusBuf), "Waiting for next title - auto-return to Menu in %dm %02ds", rem / 60, rem % 60);
+    if (directHttpReady && httpConnected) {
+        if (downloadsActive) {
+            snprintf(statusBuf, sizeof(statusBuf), "Server downloading from NUS - pulling next as soon as ready...");
+        } else if (autoExitAfterQueue && sessionCompleted > 0) {
+            int rem = AUTO_EXIT_QUIET_SECS - (int)quietSecs;
+            if (rem < 0) rem = 0;
+            snprintf(statusBuf, sizeof(statusBuf), "Queue empty - returning to Menu in %dm %02ds", rem / 60, rem % 60);
+        } else {
+            snprintf(statusBuf, sizeof(statusBuf), "Direct HTTP Pull active (FTP bypassed) - watching queue...");
+        }
+    } else if (directHttpReady) {
+        snprintf(statusBuf, sizeof(statusBuf), "Reconnecting to server over LAN HTTP (Auto Power-Down paused)...");
     } else {
         snprintf(statusBuf, sizeof(statusBuf), "Console awake & FTP active - queue games from Web UI");
     }
@@ -1181,8 +1896,8 @@ static void renderKeepAwakeScreen(
         hrs, mins
     );
 
-    uiSetMode(&gUi, "SYNC AWAKE", UI_TONE_SUCCESS);
-    uiSetTask(&gUi, stepBuf, "Keep-Awake Sync Mode", statusBuf, receivingFTP ? UI_TONE_INFO : UI_TONE_SUCCESS);
+    uiSetMode(&gUi, (directHttpReady && httpConnected) ? "HTTP SYNC" : "SYNC AWAKE", UI_TONE_SUCCESS);
+    uiSetTask(&gUi, stepBuf, "Keep-Awake Sync Mode", statusBuf, downloadsActive ? UI_TONE_INFO : UI_TONE_SUCCESS);
     uiClearProgress(&gUi);
     copyBounded(gUi.progress_right, sizeof(gUi.progress_right), tipBuf);
     uiSetFooter(&gUi, "[B / HOME] Exit to Wii U Menu", "Auto Power-Down: PAUSED");
@@ -1190,35 +1905,48 @@ static void renderKeepAwakeScreen(
 }
 
 static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int usbTarget) {
+    ServerConfig sc;
+    bool hasServerCfg = loadServerConfig(&sc);
+    if (hasServerCfg && sc.server_name[0]) {
+        uiSetHeaderServer(&gUi, sc.server_name);
+    }
+
     writeSyncAwakeMarker(true);
     uiAddLog(&gUi, UI_TONE_SUCCESS, "OK", "Auto Power-Down paused (System Settings untouched)");
-    uiAddLog(&gUi, UI_TONE_INFO, "INFO", "FTPiiU active - press [Y] for GamePad screen standby");
+    if (hasServerCfg) {
+        uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Direct HTTP Pull ready (%s:%d - bypasses FTPiiU)", sc.host, sc.port);
+    } else {
+        uiAddLog(&gUi, UI_TONE_INFO, "INFO", "FTP fallback mode - run 1-Click Install once to enable HTTP Pull");
+    }
+
+    char *httpRespBuf = (char *)malloc(HTTP_BUF_SIZE);
 
     OSTime startTime = OSGetSystemTime();
+    OSTime lastHttpPoll = 0;
     OSTime lastManifestCheck = 0;
     OSTime lastStorageCheck = 0;
     OSTime lastDraw = 0;
     OSTime lastActivityTime = startTime;
 
     uint64_t lastSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
-    bool receivingFTP = false;
+    bool httpConnected = false;
+    bool downloadsActive = false;
     bool autoExitAfterQueue = true;
     bool screenStandby = false;
     int sessionCompleted = 0;
 
-    renderKeepAwakeScreen(0, 0, autoExitAfterQueue, false, 0);
+    renderKeepAwakeScreen(0, 0, autoExitAfterQueue, hasServerCfg, false, false, 0);
 
     while (WHBProcIsRunning()) {
         uint32_t btns = uiPollButtons();
         if (btns != 0) {
             if (screenStandby) {
-                /* First button press wakes the GamePad screen cleanly without triggering exit */
                 uiSetGamePadStandby(false);
                 screenStandby = false;
                 uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen awake");
                 renderKeepAwakeScreen(
                     (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
-                    sessionCompleted, autoExitAfterQueue, receivingFTP,
+                    sessionCompleted, autoExitAfterQueue, hasServerCfg, httpConnected, downloadsActive,
                     (uint64_t)OSTicksToSeconds(OSGetSystemTime() - lastActivityTime)
                 );
                 OSSleepTicks(OSMillisecondsToTicks(200));
@@ -1234,7 +1962,7 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                 uiAddLog(&gUi, UI_TONE_INFO, "INFO", "GamePad screen standby ON (press any button to wake)");
                 renderKeepAwakeScreen(
                     (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
-                    sessionCompleted, autoExitAfterQueue, receivingFTP,
+                    sessionCompleted, autoExitAfterQueue, hasServerCfg, httpConnected, downloadsActive,
                     (uint64_t)OSTicksToSeconds(OSGetSystemTime() - lastActivityTime)
                 );
                 OSSleepTicks(OSMillisecondsToTicks(250));
@@ -1247,15 +1975,75 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                 uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Auto-exit after queue finishes: %s", autoExitAfterQueue ? "ON" : "OFF");
                 renderKeepAwakeScreen(
                     (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
-                    sessionCompleted, autoExitAfterQueue, receivingFTP, 0
+                    sessionCompleted, autoExitAfterQueue, hasServerCfg, httpConnected, downloadsActive, 0
                 );
             }
         }
 
         OSTime now = OSGetSystemTime();
 
-        /* Check every 1.5s for a complete manifest (#END) dropped by wiiu-ftp-worker */
-        if (OSTicksToMilliseconds(now - lastManifestCheck) >= 1500) {
+        /* 1. Direct HTTP Pull poll every 3s (bypasses ftpiiu_plugin completely!) */
+        if (hasServerCfg && httpRespBuf && (lastHttpPoll == 0 || OSTicksToMilliseconds(now - lastHttpPoll) >= 3000)) {
+            lastHttpPoll = now;
+            if (httpGetText(&sc, "/api/sync/next", httpRespBuf, HTTP_BUF_SIZE)) {
+                SyncNextResp resp;
+                if (parseSyncNextResponse(httpRespBuf, &sc, &resp)) {
+                    httpConnected = true;
+                    if (resp.server_name[0]) {
+                        copyBounded(sc.server_name, sizeof(sc.server_name), resp.server_name);
+                        uiSetHeaderServer(&gUi, sc.server_name);
+                    }
+                    downloadsActive = resp.downloads_active;
+                    if (downloadsActive) {
+                        lastActivityTime = OSGetSystemTime();
+                    }
+
+                    if (strcmp(resp.action, "pull_install") == 0 && resp.file_count > 0) {
+                        bool userExited = false;
+                        int done = runDirectHttpPullJob(fsa, usbPath, usbTarget, &sc, &resp, &screenStandby, &userExited);
+                        freeSyncNextResp(&resp);
+                        if (userExited) {
+                            break;
+                        }
+                        if (done > 0) {
+                            sessionCompleted += done;
+                        }
+                        lastActivityTime = OSGetSystemTime();
+                        lastHttpPoll = 0; /* Immediately check for next queued game! */
+                        refreshStorageCards(fsa, usbPath, -1);
+                        if (!screenStandby) {
+                            renderKeepAwakeScreen(
+                                (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                                sessionCompleted, autoExitAfterQueue, hasServerCfg, true, false, 0
+                            );
+                        }
+                        continue;
+                    } else if (strcmp(resp.action, "scan") == 0 || strcmp(resp.action, "uninstall") == 0 || strcmp(resp.action, "install") == 0) {
+                        int done = executeManifest(fsa, usbPath, usbTarget, &resp.manifest, true);
+                        freeSyncNextResp(&resp);
+                        if (strcmp(resp.action, "install") == 0 && done > 0) {
+                            sessionCompleted += done;
+                        }
+                        lastActivityTime = OSGetSystemTime();
+                        lastHttpPoll = 0;
+                        refreshStorageCards(fsa, usbPath, -1);
+                        if (!screenStandby) {
+                            renderKeepAwakeScreen(
+                                (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                                sessionCompleted, autoExitAfterQueue, hasServerCfg, true, false, 0
+                            );
+                        }
+                        continue;
+                    }
+                    freeSyncNextResp(&resp);
+                }
+            } else {
+                httpConnected = false;
+            }
+        }
+
+        /* 2. Fallback: check SD manifest every 3s if Direct HTTP isn't configured or offline */
+        if ((!hasServerCfg || !httpConnected) && OSTicksToMilliseconds(now - lastManifestCheck) >= 3000) {
             lastManifestCheck = now;
             Manifest m;
             if (loadManifest(&m, true)) {
@@ -1263,34 +2051,35 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                 if (done > 0) {
                     sessionCompleted += done;
                 }
+                if (!hasServerCfg && loadServerConfig(&sc)) {
+                    hasServerCfg = true;
+                }
                 lastActivityTime = OSGetSystemTime();
                 lastSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
-                receivingFTP = false;
                 refreshStorageCards(fsa, usbPath, -1);
-                renderKeepAwakeScreen(
-                    (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
-                    sessionCompleted, autoExitAfterQueue, false, 0
-                );
+                if (!screenStandby) {
+                    renderKeepAwakeScreen(
+                        (uint64_t)OSTicksToSeconds(OSGetSystemTime() - startTime),
+                        sessionCompleted, autoExitAfterQueue, hasServerCfg, httpConnected, downloadsActive, 0
+                    );
+                }
                 continue;
             }
         }
 
-        /* Refresh USB/SD storage bars every 8s and detect active FTP writes */
-        if (OSTicksToMilliseconds(now - lastStorageCheck) >= 8000) {
+        /* 3. Refresh storage bars every 15s (also keeps USB HDD gently awake) */
+        if (OSTicksToMilliseconds(now - lastStorageCheck) >= 15000) {
             lastStorageCheck = now;
             uint64_t curSdFree = getDeviceFreeBytes(fsa, SD_FSA_PATH);
             if (curSdFree != lastSdFree) {
-                receivingFTP = true;
                 lastActivityTime = now;
                 lastSdFree = curSdFree;
-            } else if (OSTicksToSeconds(now - lastActivityTime) >= 20) {
-                receivingFTP = false;
             }
             refreshStorageCards(fsa, usbPath, -1);
         }
 
         uint64_t quietSecs = (uint64_t)OSTicksToSeconds(now - lastActivityTime);
-        if (autoExitAfterQueue && sessionCompleted > 0 && !receivingFTP && quietSecs >= AUTO_EXIT_QUIET_SECS) {
+        if (autoExitAfterQueue && sessionCompleted > 0 && !downloadsActive && quietSecs >= AUTO_EXIT_QUIET_SECS) {
             if (screenStandby) {
                 uiSetGamePadStandby(false);
                 screenStandby = false;
@@ -1305,13 +2094,16 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
             lastDraw = now;
             renderKeepAwakeScreen(
                 (uint64_t)OSTicksToSeconds(now - startTime),
-                sessionCompleted, autoExitAfterQueue, receivingFTP, quietSecs
+                sessionCompleted, autoExitAfterQueue, hasServerCfg, httpConnected, downloadsActive, quietSecs
             );
         }
 
         OSSleepTicks(OSMillisecondsToTicks(100));
     }
 
+    if (httpRespBuf) {
+        free(httpRespBuf);
+    }
     if (screenStandby) {
         uiSetGamePadStandby(false);
     }
@@ -1373,7 +2165,7 @@ static void runSession() {
         writeSyncAwakeMarker(false);
         executeManifest(fsa, usbPath, usbTarget, &manifest, false);
     } else {
-        /* Launched manually from Wii U Home Menu: enter Keep-Awake Sync Mode */
+        /* Launched manually from Wii U Home Menu: enter Keep-Awake Sync Mode (Direct HTTP Pull) */
         runKeepAwakeSyncLoop(fsa, usbPath, usbTarget);
     }
 

@@ -171,10 +171,11 @@ If you prefer copying files onto your SD card manually from a computer:
 
 ### Recommended Wii U Quality-of-Life Tweaks
 
-- **Keep-Awake Sync Mode (No System Settings Changes Required!)**: Need to leave a large overnight queue transferring without turning off Auto Power-Down in Wii U System Settings? Simply open **`Wii U Auto-Installer`** from your Wii U Home Menu:
+- **Keep-Awake Sync Mode with Direct HTTP Pull (Bypasses FTPiiU & Keeps Auto Power-Down Intact!)**: Need to leave a large multi-game overnight queue transferring without turning off Auto Power-Down in Wii U System Settings — and without risking Aroma `ftpiiu_plugin` multi-hour hangs? Open **`Wii U Auto-Installer`** from your Wii U Home Menu:
   - Pauses Auto Power-Down (`IMDisableAPD`) while open and restores your System Settings automatically on exit.
-  - Keeps Aroma's FTP server active and installs each game straight to USB as soon as it finishes uploading.
-  - Press **`[Y]`** to put the GamePad display into standby (any button wakes it), **`[X]`** to toggle auto-return to the Wii U Menu once the queue finishes + 5 quiet minutes (so Nintendo's normal Auto Power-Down shuts off the console afterward), or **`[B]` / `[HOME]`** to exit immediately.
+  - **Direct HTTP Pull:** Pulls queued WUP packages directly from `wiiu-web` over plain LAN HTTP (64 KB buffered writes, byte-exact `Range:` resume, 15s Wi-Fi glitch recovery) while `wiiu-ftp-worker` stands down completely — bypassing `ftpiiu_plugin` altogether!
+  - Installs each title straight to USB as soon as it finishes pulling, cleans SD staging, and loops to the next game (even waiting patiently while your server finishes downloading active NUS titles).
+  - Press **`[Y]`** to put the GamePad display into standby (any button wakes it), **`[X]`** to toggle auto-return to the Wii U Menu once all downloads & queued installs finish + 5 quiet minutes (so Nintendo's normal Auto Power-Down shuts off the console afterward), or **`[B]` / `[HOME]`** to pause & exit immediately.
 - **Autoboot into Aroma**: Run **PayloadLoader Installer** on your Wii U and set **Aroma** as the default autoboot environment so you don't have to pick an environment on every boot.
 - **Mii Auto Sign-In**: In Wii U **User Settings**, enable automatic sign-in for your primary Mii so the console lands directly on the Home Menu (allowing hands-free installs without touching the GamePad).
 - **Wired Ethernet Adapter**: If you want faster, more reliable FTP transfers than Wii U Wi-Fi, use a USB 2.0 adapter with the original **ASIX AX88772 / AX88772A** chipset (such as the official Nintendo `RVL-015` / `WUP-010`). Newer `AX88772C` and Realtek USB adapters are not natively supported by Wii U OS.

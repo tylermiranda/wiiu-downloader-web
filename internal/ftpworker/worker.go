@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jlaffaye/ftp"
@@ -26,14 +27,20 @@ import (
 	"github.com/tylermiranda/wiiu-downloader-web/internal/wiiload"
 )
 
-var errInteractivePreempt = errors.New("paused for interactive Wii U action")
+var (
+	errInteractivePreempt = errors.New("paused for interactive Wii U action")
+	errTransferStalled    = errors.New("ftp transfer stalled")
+)
 
 const (
 	dialTimeout              = 4 * time.Second
+	defaultStallTimeout      = 45 * time.Second
+	defaultBusyBackoffBase   = 8 * time.Second
 	wiiloadPluginPath        = "/fs/vol/external01/wiiu/environments/aroma/plugins/wiiload.wps"
 	autoInstallerAppPath     = "/fs/vol/external01/wiiu/apps/WiiUAutoInstaller.wuhb"
 	legacyAutoInstallerPath  = "/fs/vol/external01/wiiu/apps/TowerAutoInstaller.wuhb"
 	syncAwakeMarkerPath      = "/fs/vol/external01/wiiu/apps/.wiiu-sync-awake"
+	serverConfigPath         = "/fs/vol/external01/wiiu/apps/.wiiu-downloader-server.cfg"
 	wiiUMenuPackageDir       = "/fs/vol/content/Common/Package"
 	wiiUMenuMarkerFile       = "Men.pack"
 	manifestFilename         = ".wiiu-autoinstall.cfg"
@@ -58,6 +65,10 @@ type Worker struct {
 	serverName          string
 	sendWiiloadFn       SendWiiloadFunc
 	nowFn               func() time.Time
+	stallTimeout        time.Duration
+	busyBackoffBase     time.Duration
+	consecutiveBusy     int
+	backoffUntil        time.Time
 	menuIdleSince       time.Time
 	lastInstallLaunchAt time.Time
 	lastStallCheckAt    time.Time
@@ -66,11 +77,13 @@ type Worker struct {
 
 func New(st *store.Store, downloadsDir string) *Worker {
 	return &Worker{
-		store:         st,
-		downloadsDir:  downloadsDir,
-		serverName:    "Server",
-		sendWiiloadFn: wiiload.SendBytes,
-		nowFn:         time.Now,
+		store:           st,
+		downloadsDir:    downloadsDir,
+		serverName:      "Server",
+		sendWiiloadFn:   wiiload.SendBytes,
+		nowFn:           time.Now,
+		stallTimeout:    defaultStallTimeout,
+		busyBackoffBase: defaultBusyBackoffBase,
 	}
 }
 
@@ -140,13 +153,57 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 
 		// 2b. Handle direct SD card actions ("Install SD folder(s) to USB", "Clean ._ junk files").
+		// When Direct HTTP Pull (Keep-Awake Sync Mode) is active, wiiu-web dispatches scan/uninstall/install
+		// straight over HTTP without touching ftpiiu_plugin!
+		syncPullActive := w.store.IsSyncPullActive(35 * time.Second)
 		if reqID, payload, err := w.store.GetPendingSDAction(); err == nil && reqID != "" {
-			res, launched := w.HandleSDAction(ctx, reqID, payload, cfg)
-			_ = w.store.SaveSDActionResult(res)
-			if launched {
-				w.lastInstallLaunchAt = w.now()
-				w.lastStallCheckAt = time.Time{}
-				lastProbeAt = time.Now()
+			httpHandled := payload.Action == "scan_storage" || payload.Action == "uninstall_usb_titles" || payload.Action == "install_sd_folders"
+			if !(syncPullActive && httpHandled) {
+				res, launched := w.HandleSDAction(ctx, reqID, payload, cfg)
+				_ = w.store.SaveSDActionResult(res)
+				if launched {
+					w.lastInstallLaunchAt = w.now()
+					w.lastStallCheckAt = time.Time{}
+					lastProbeAt = time.Now()
+				}
+			}
+		}
+
+		// Stand completely clear of ftpiiu_plugin while WiiUAutoInstaller is pulling directly over HTTP!
+		if syncPullActive {
+			ws, _ := w.store.GetWorkerState()
+			msg := ws.StatusMessage
+			if msg == "" {
+				msg = "Keep-Awake Sync Mode (Direct HTTP Pull active)"
+			}
+			_ = w.store.UpdateWorkerHeartbeat(true, ws.ActiveFTPJobID, msg, false)
+			lastOnline = true
+			lastProbeAt = time.Now()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				continue
+			}
+		} else {
+			// If a Direct HTTP Pull dropped unexpectedly (e.g. console power loss) leaving a job in
+			// 'transferring' with no active FTP worker upload, recover it once the heartbeat expires.
+			if ws, err := w.store.GetWorkerState(); err == nil && ws.SyncPullSeenAt != "" {
+				if seenAt, err := time.Parse(time.RFC3339, ws.SyncPullSeenAt); err == nil && time.Since(seenAt) > 50*time.Second {
+					_ = w.store.ResetInterruptedFTPJobs()
+				}
+			}
+		}
+
+		// Respect post-stall / 450-busy backoff before re-dialing ftpiiu_plugin.
+		if !w.backoffUntil.IsZero() && w.now().Before(w.backoffUntil) {
+			ws, _ := w.store.GetWorkerState()
+			_ = w.store.UpdateWorkerHeartbeat(ws.WiiUOnline, 0, ws.StatusMessage, false)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				continue
 			}
 		}
 
@@ -511,6 +568,7 @@ func (w *Worker) quickCheck(ctx context.Context, cfg store.Settings) (bool, stri
 	defer conn.Quit()
 	remoteBase := effectiveRemoteBase(cfg)
 	w.detectCapabilities(conn)
+	w.syncServerConfig(conn, cfg)
 	w.reconcileResultFile(conn, remoteBase)
 	w.scanStagedFolders(conn, remoteBase)
 	return true, fmt.Sprintf("Wii U online (%d ms)", time.Since(start).Milliseconds())
@@ -641,6 +699,7 @@ func (w *Worker) InstallWiiloadPlugin(ctx context.Context, reqID string, cfg sto
 	if fileExists(conn, legacyAutoInstallerPath) {
 		_ = deleteFile(conn, legacyAutoInstallerPath)
 	}
+	w.syncServerConfig(conn, cfg)
 
 	w.detectCapabilities(conn)
 	res.Success = true
@@ -1315,6 +1374,7 @@ func (w *Worker) runTransferBatch(ctx context.Context, cfg store.Settings) bool 
 
 	remoteBase := effectiveRemoteBase(cfg)
 	w.detectCapabilities(conn)
+	w.syncServerConfig(conn, cfg)
 	w.reconcileResultFile(conn, remoteBase)
 	w.scanStagedFolders(conn, remoteBase)
 	_ = w.store.UpdateWorkerHeartbeat(true, 0, "Wii U online — checking transfer queue", true)
@@ -1357,14 +1417,35 @@ func (w *Worker) runTransferBatch(ctx context.Context, cfg store.Settings) bool 
 		}
 		w.scanStagedFolders(conn, effectiveRemoteBase(cfg))
 
-		// Install-after-each-game: break right after 1 completed game so maybeTriggerUSBInstall()
-		// installs to USB and cleans SD before FTPing the next title (prevents SD card overflow).
-		if cfg.AutoInstallEnabled && cfg.AutoInstallPerGame {
-			if done, err := w.store.GetFTPJob(job.ID); err == nil && done.Status == store.FTPStatusTransferred {
-				return true
-			}
+		// Always end the FTP session after completing 1 title so ftpiiu_plugin frees session
+		// buffers/sockets cleanly between multi-GB games (and lets auto-install run immediately).
+		if done, err := w.store.GetFTPJob(job.ID); err == nil && done.Status == store.FTPStatusTransferred {
+			return true
 		}
 	}
+}
+
+// syncServerConfig keeps sd:/wiiu/apps/.wiiu-downloader-server.cfg up to date so Keep-Awake Sync Mode
+// can pull WUP files directly from wiiu-web over LAN HTTP without needing ftpiiu_plugin.
+func (w *Worker) syncServerConfig(conn *ftp.ServerConn, cfg store.Settings) {
+	cbHost, cbPort := parseCallbackURL(cfg.CallbackURL)
+	if cbHost == "" || cbPort <= 0 {
+		return
+	}
+	var sb strings.Builder
+	if w.serverName != "" {
+		fmt.Fprintf(&sb, "server_name=%s\n", strings.NewReplacer("\n", " ", "\r", " ").Replace(w.serverName))
+	}
+	fmt.Fprintf(&sb, "callback_host=%s\n", cbHost)
+	fmt.Fprintf(&sb, "callback_port=%d\n", cbPort)
+	payload := sb.String()
+	if sz, err := conn.FileSize(serverConfigPath); err == nil && sz == int64(len(payload)) {
+		return
+	}
+	if err := ensureRemoteDir(conn, path.Dir(serverConfigPath)); err != nil {
+		return
+	}
+	_ = conn.Stor(serverConfigPath, strings.NewReader(payload))
 }
 
 type localFileEntry struct {
@@ -1446,21 +1527,36 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 				log.Printf("[ftp-worker] job #%d yielded mid-file (%s) for interactive request", job.ID, f.relPath)
 				return true
 			}
+			if errors.Is(err, errTransferStalled) {
+				stallSec := int(w.effectiveStallTimeout().Seconds())
+				w.backoffUntil = w.now().Add(10 * time.Second)
+				msg := fmt.Sprintf("Wii U FTP stalled (%ds with no progress on %s) — reconnecting in 10s", stallSec, f.relPath)
+				_ = w.store.RequeueFTPJob(job.ID, msg)
+				_ = w.store.UpdateWorkerHeartbeat(true, 0, msg, true)
+				log.Printf("[ftp-worker] job #%d %s", job.ID, msg)
+				return false
+			}
 			if isConnectionError(err) || ctx.Err() != nil {
 				_ = w.store.RequeueFTPJob(job.ID, fmt.Sprintf("Wii U went offline mid-transfer (%d/%d files done) — will auto-resume", idx, len(files)))
 				_ = w.store.UpdateWorkerHeartbeat(false, 0, "Wii U went offline mid-transfer — will auto-resume", true)
 				return false
 			}
 			if isTransientFTPError(err) {
-				_ = w.store.RequeueFTPJob(job.ID, fmt.Sprintf("Wii U SD briefly busy (%s: %v) — will auto-retry", f.relPath, err))
-				log.Printf("[ftp-worker] job #%d transient FTP error on %s (%v) — re-queued", job.ID, f.relPath, err)
-				return true
+				w.consecutiveBusy++
+				delay := w.effectiveBusyBackoff(w.consecutiveBusy)
+				w.backoffUntil = w.now().Add(delay)
+				msg := fmt.Sprintf("Wii U SD briefly busy (%s: %v) — retrying cleanly in %ds", f.relPath, err, int(delay.Seconds()))
+				_ = w.store.RequeueFTPJob(job.ID, msg)
+				_ = w.store.UpdateWorkerHeartbeat(true, 0, msg, true)
+				log.Printf("[ftp-worker] job #%d transient FTP error on %s (%v) — closing session & backing off %v", job.ID, f.relPath, err, delay)
+				return false
 			}
 			_ = w.store.FailFTPJob(job.ID, fmt.Sprintf("upload %s failed: %v", f.relPath, err))
 			_ = w.store.EnqueueNotification("error", "Wii U FTP Failed", fmt.Sprintf("%s: %v", job.TitleName, err), fmt.Sprintf("ftp-err-%d", job.ID), "/#library")
 			return true
 		}
 
+		w.consecutiveBusy = 0
 		completedBytes += f.size
 		_ = w.store.UpdateFTPProgress(job.ID, idx+1, len(files), f.relPath, completedBytes, totalBytes, 0)
 	}
@@ -1508,6 +1604,28 @@ func (w *Worker) transferSingleJob(ctx context.Context, conn *ftp.ServerConn, tr
 	return true
 }
 
+func (w *Worker) effectiveStallTimeout() time.Duration {
+	if w.stallTimeout > 0 {
+		return w.stallTimeout
+	}
+	return defaultStallTimeout
+}
+
+func (w *Worker) effectiveBusyBackoff(attempt int) time.Duration {
+	base := w.busyBackoffBase
+	if base <= 0 {
+		base = defaultBusyBackoffBase
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := time.Duration(attempt) * base
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
 func (w *Worker) uploadOneFile(
 	ctx context.Context,
 	conn *ftp.ServerConn,
@@ -1526,6 +1644,10 @@ func (w *Worker) uploadOneFile(
 	}
 	defer fp.Close()
 
+	var lastActivityNS atomic.Int64
+	lastActivityNS.Store(time.Now().UnixNano())
+	stallLimit := w.effectiveStallTimeout()
+
 	preemptCtx, preemptCancel := context.WithCancelCause(ctx)
 	doneWatch := make(chan struct{})
 	go func() {
@@ -1541,8 +1663,15 @@ func (w *Worker) uploadOneFile(
 				}
 				return
 			case <-t.C:
-				if w.hasPendingInteractiveRequest() {
+				if w.hasPendingInteractiveRequest() || w.store.IsSyncPullActive(35*time.Second) {
 					preemptCancel(errInteractivePreempt)
+					if tracker != nil {
+						tracker.AbortAll()
+					}
+					return
+				}
+				if stallLimit > 0 && time.Since(time.Unix(0, lastActivityNS.Load())) >= stallLimit {
+					preemptCancel(errTransferStalled)
 					if tracker != nil {
 						tracker.AbortAll()
 					}
@@ -1557,11 +1686,12 @@ func (w *Worker) uploadOneFile(
 	}()
 
 	cr := &progressReader{
-		ctx:       preemptCtx,
-		r:         fp,
-		startAt:   time.Now(),
-		lastAt:    time.Now(),
-		lastFlush: time.Now(),
+		ctx:            preemptCtx,
+		r:              fp,
+		startAt:        time.Now(),
+		lastAt:         time.Now(),
+		lastFlush:      time.Now(),
+		lastActivityNS: &lastActivityNS,
 		onProgress: func(fileBytes int64, speedBPS int64) {
 			done := baseBytes + fileBytes
 			if done > totalBytes {
@@ -1573,22 +1703,25 @@ func (w *Worker) uploadOneFile(
 	}
 
 	err = conn.Stor(remoteFile, cr)
-	if errors.Is(context.Cause(preemptCtx), errInteractivePreempt) {
+	if cause := context.Cause(preemptCtx); errors.Is(cause, errInteractivePreempt) {
 		return errInteractivePreempt
+	} else if errors.Is(cause, errTransferStalled) {
+		return errTransferStalled
 	}
 	return err
 }
 
 type progressReader struct {
-	ctx        context.Context
-	r          io.Reader
-	readTotal  int64
-	startAt    time.Time
-	lastAt     time.Time
-	lastBytes  int64
-	emaSpeed   float64
-	lastFlush  time.Time
-	onProgress func(fileBytes int64, speedBPS int64)
+	ctx            context.Context
+	r              io.Reader
+	readTotal      int64
+	startAt        time.Time
+	lastAt         time.Time
+	lastBytes      int64
+	emaSpeed       float64
+	lastFlush      time.Time
+	lastActivityNS *atomic.Int64
+	onProgress     func(fileBytes int64, speedBPS int64)
 }
 
 func (p *progressReader) Read(buf []byte) (int, error) {
@@ -1600,8 +1733,11 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	}
 	n, err := p.r.Read(buf)
 	if n > 0 {
-		p.readTotal += int64(n)
 		now := time.Now()
+		if p.lastActivityNS != nil {
+			p.lastActivityNS.Store(now.UnixNano())
+		}
+		p.readTotal += int64(n)
 		if dt := now.Sub(p.lastAt).Seconds(); dt >= 0.4 {
 			inst := float64(p.readTotal-p.lastBytes) / dt
 			if p.emaSpeed <= 0 {

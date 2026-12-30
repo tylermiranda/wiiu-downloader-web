@@ -324,6 +324,8 @@ type WorkerState struct {
 	StorageScannedAt     string           `json:"storage_scanned_at,omitempty"`
 	SDActionReqID        string           `json:"-"`
 	LastSDAction         *ActionResult    `json:"last_sd_action,omitempty"`
+	SyncPullSeenAt       string           `json:"sync_pull_seen_at,omitempty"`
+	SyncPullActive       bool             `json:"sync_pull_active"`
 }
 
 type Store struct {
@@ -518,6 +520,7 @@ func (s *Store) migrate() error {
 		{"worker_state", "sd_action_req_id", "TEXT NOT NULL DEFAULT ''"},
 		{"worker_state", "sd_action_payload_json", "TEXT NOT NULL DEFAULT ''"},
 		{"worker_state", "sd_action_res_json", "TEXT NOT NULL DEFAULT ''"},
+		{"worker_state", "sync_pull_seen_at", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, a := range alters {
 		if err := s.ensureColumn(a.table, a.col, a.def); err != nil {
@@ -1383,14 +1386,14 @@ func (s *Store) GetWorkerState() (WorkerState, error) {
 		       last_seen_at, last_check_at, active_ftp_job_id, status_message,
 		       probe_request_id, probe_result_json, install_wiiload_req_id, install_wiiload_res_json,
 		       sd_staged_json, usb_free_bytes, usb_total_bytes, sd_total_bytes, sd_free_bytes, storage_scanned_at,
-		       sd_action_req_id, sd_action_res_json
+		       sd_action_req_id, sd_action_res_json, sync_pull_seen_at
 		FROM worker_state WHERE id = 1
 	`).Scan(
 		&ws.WorkerAliveAt, &online, &wiiloadInst, &autoInst, &autoUpToDate, &onMenu,
 		&ws.LastSeenAt, &ws.LastCheckAt, &ws.ActiveFTPJobID, &ws.StatusMessage,
 		&ws.ProbeRequestID, &ws.ProbeResultJSON, &ws.InstallWiiloadReqID, &wiiloadResJSON,
 		&sdStagedJSON, &usbFree, &usbTotal, &sdTotal, &sdFree, &ws.StorageScannedAt,
-		&ws.SDActionReqID, &sdActionResJSON,
+		&ws.SDActionReqID, &sdActionResJSON, &ws.SyncPullSeenAt,
 	)
 	if err != nil {
 		return ws, err
@@ -1427,6 +1430,11 @@ func (s *Store) GetWorkerState() (WorkerState, error) {
 	if ws.WorkerAliveAt != "" {
 		if t, err := time.Parse(time.RFC3339, ws.WorkerAliveAt); err == nil {
 			ws.WorkerAlive = time.Since(t) < 90*time.Second
+		}
+	}
+	if ws.SyncPullSeenAt != "" {
+		if t, err := time.Parse(time.RFC3339, ws.SyncPullSeenAt); err == nil {
+			ws.SyncPullActive = time.Since(t) < 35*time.Second
 		}
 	}
 	if ws.ProbeResultJSON != "" {
@@ -1477,6 +1485,41 @@ func (s *Store) UpdateWorkerCapabilities(wiiloadInstalled, autoInstallerInstalle
 		WHERE id = 1
 	`, boolToInt(wiiloadInstalled), boolToInt(autoInstallerInstalled), boolToInt(autoInstallerUpToDate), boolToInt(onWiiUMenu))
 	return err
+}
+
+// TouchSyncPullHeartbeat records live direct-HTTP Keep-Awake Sync Mode activity from WiiUAutoInstaller.
+func (s *Store) TouchSyncPullHeartbeat(activeFTPJobID int64, statusMsg string) error {
+	now := nowISO()
+	_, err := s.db.Exec(`
+		UPDATE worker_state
+		SET sync_pull_seen_at = ?, wiiu_online = 1, on_wiiu_menu = 1,
+		    last_seen_at = ?, last_check_at = ?, active_ftp_job_id = ?, status_message = ?
+		WHERE id = 1
+	`, now, now, now, activeFTPJobID, statusMsg)
+	return err
+}
+
+// IsSyncPullActive returns true when WiiUAutoInstaller recently polled /api/sync/* directly over HTTP.
+func (s *Store) IsSyncPullActive(window time.Duration) bool {
+	var seenAt string
+	if err := s.db.QueryRow(`SELECT sync_pull_seen_at FROM worker_state WHERE id = 1`).Scan(&seenAt); err != nil || seenAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, seenAt)
+	if err != nil {
+		return false
+	}
+	return time.Since(t) < window
+}
+
+// HasActiveDownloadJobs returns true if any NUS download is queued, downloading, decrypting, or paused.
+func (s *Store) HasActiveDownloadJobs() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`
+		SELECT COUNT(1) FROM download_jobs
+		WHERE status IN (?, ?, ?, ?)
+	`, DownloadStatusQueued, DownloadStatusDownloading, DownloadStatusDecrypting, DownloadStatusPaused).Scan(&n)
+	return n > 0, err
 }
 
 func (s *Store) RequestFTPProbe(reqID string) error {

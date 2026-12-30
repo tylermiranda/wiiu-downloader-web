@@ -2,6 +2,7 @@ package ftpworker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1243,5 +1244,89 @@ func TestKeepAwakeSyncModeDispatchesWithoutWiiload(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("expected stale .wiiu-sync-awake marker deleted once back on Wii U Menu, err=%v", err)
+	}
+}
+
+func TestFTPWorkerStallWatchdogAndBusyBackoff(t *testing.T) {
+	tmp := t.TempDir()
+	sdRoot := filepath.Join(tmp, "wiiu_sd")
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/external01/install"), 0o755)
+	_ = os.MkdirAll(filepath.Join(sdRoot, "fs/vol/external01/wiiu/apps"), 0o755)
+
+	srv := startMiniFTP(t, sdRoot)
+	host, port := srv.Addr()
+
+	st, err := store.Open(filepath.Join(tmp, "wiiu.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := store.DefaultSettings()
+	cfg.FTPHost = host
+	cfg.FTPPort = port
+	cfg.CallbackURL = "http://192.0.2.50:8840"
+	_ = st.SaveSettings(cfg)
+
+	dlDir := filepath.Join(tmp, "dl")
+	gameDir := filepath.Join(dlDir, "wup", "Stall Test [0005000010990001]")
+	_ = os.MkdirAll(gameDir, 0o755)
+	_ = os.WriteFile(filepath.Join(gameDir, "00000000.app"), bytes.Repeat([]byte("A"), 2*1024*1024), 0o644)
+
+	job, err := st.EnqueueFTPJob(store.EnqueueFTPInput{
+		DownloadJobID: 55,
+		TitleID:       "0005000010990001",
+		TitleName:     "Stall Test",
+		LocalPath:     gameDir,
+		RemoteFolder:  "Stall Test [0005000010990001]",
+		FilesTotal:    1,
+		BytesTotal:    2 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueFTPJob: %v", err)
+	}
+
+	w := New(st, dlDir)
+	w.stallTimeout = 800 * time.Millisecond
+	w.busyBackoffBase = 5 * time.Second
+
+	// 0. Probe / quickCheck auto-populates .wiiu-downloader-server.cfg on SD for Keep-Awake Direct HTTP Pull.
+	if online, _ := w.quickCheck(context.Background(), cfg); !online {
+		t.Fatalf("expected quickCheck online=true")
+	}
+	cfgRaw, err := os.ReadFile(filepath.Join(sdRoot, "fs/vol/external01/wiiu/apps/.wiiu-downloader-server.cfg"))
+	if err != nil || !strings.Contains(string(cfgRaw), "callback_host=192.0.2.50") {
+		t.Fatalf("expected .wiiu-downloader-server.cfg written on SD, err=%v raw=%q", err, string(cfgRaw))
+	}
+
+	// 1. 450 "Device or resource busy" on game file must close session (online=false), re-queue job, and set backoffUntil!
+	srv.mu.Lock()
+	srv.failBusyOnce = true
+	srv.mu.Unlock()
+
+	if online := w.runTransferBatch(context.Background(), cfg); online {
+		t.Fatalf("expected 450 busy error to close FTP session cleanly (online=false)")
+	}
+	if w.consecutiveBusy != 1 || !w.backoffUntil.After(time.Now().Add(3*time.Second)) {
+		t.Fatalf("expected backoffUntil set after 450 busy, got consecutive=%d backoff=%v", w.consecutiveBusy, time.Until(w.backoffUntil))
+	}
+
+	// 2. Stalled STOR (blocking TCP data socket) must abort cleanly via stall watchdog within ~2s!
+	srv.mu.Lock()
+	srv.storChunkDelay = 1500 * time.Millisecond
+	srv.mu.Unlock()
+
+	startAt := time.Now()
+	online := w.runTransferBatch(context.Background(), cfg)
+	elapsed := time.Since(startAt)
+	if online {
+		t.Fatalf("expected stalled STOR to close session cleanly (online=false)")
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("stall watchdog took too long: %v", elapsed)
+	}
+	got, _ := st.GetFTPJob(job.ID)
+	if got.Status != store.FTPStatusQueued || !strings.Contains(got.LastError, "stalled") {
+		t.Fatalf("expected stalled job cleanly re-queued with stall reason, got status=%s err=%q", got.Status, got.LastError)
 	}
 }
