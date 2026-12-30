@@ -1149,7 +1149,7 @@ static int runUninstallBatch(FSAClientHandle fsa, int mcpHandle, const Manifest 
     int failed = 0;
     char lastLabel[160] = "";
 
-    for (int i = 0; i < m->uninstall_count && WHBProcIsRunning(); i++) {
+    for (int i = 0; i < m->uninstall_count && uiProcIsRunning(); i++) {
         if (uiPollCancelRequested(&gUi)) {
             break;
         }
@@ -1367,7 +1367,7 @@ static int executeManifest(FSAClientHandle fsa, const char *usbPath, int usbTarg
         } else {
             char firstInstalledName[160] = "";
 
-            for (int i = 0; i < manifest->job_count && WHBProcIsRunning(); i++) {
+            for (int i = 0; i < manifest->job_count && uiProcIsRunning(); i++) {
                 if (uiPollCancelRequested(&gUi)) {
                     break;
                 }
@@ -1837,7 +1837,7 @@ static int pullSingleFileHTTP(
             result = -2;
             break;
         }
-        if (!WHBProcIsRunning()) {
+        if (!uiProcIsRunning()) {
             result = -1;
             break;
         }
@@ -1850,7 +1850,7 @@ static int pullSingleFileHTTP(
                 if (*screenStandby) {
                     uiSetGamePadStandby(false);
                     *screenStandby = false;
-                } else if (btns & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+                } else if (btns & VPAD_BUTTON_B) {
                     result = -1;
                     break;
                 } else if (btns & VPAD_BUTTON_Y) {
@@ -2029,7 +2029,7 @@ static int runDirectHttpPullJob(
     uiSetMode(&gUi, "HTTP PULL", UI_TONE_INFO);
     uiSetTask(&gUi, "DIRECT HTTP SYNC", pull->title_name, "Connecting directly to server (FTP bypassed)...", UI_TONE_INFO);
     uiSetProgress(&gUi, 0, "0%", "Starting...");
-    uiSetFooter(&gUi, "[Y] Screen Off  |  [B / HOME] Pause & Exit", "Direct HTTP Pull");
+    uiSetFooter(&gUi, "[Y] Screen Off  |  [B] Pause & Exit", "Direct HTTP Pull");
     uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Pulling %s (%d files) over Direct HTTP (%dx256KB async)", pull->title_name, pull->file_count, gSdWriter.slotCount);
     uiPresent(&gUi);
 
@@ -2061,9 +2061,9 @@ static int runDirectHttpPullJob(
             }
             uiAddLog(&gUi, UI_TONE_WARN, "WARN", "Wi-Fi blip on %s - resuming (%d/6)...", fe->rel_path, attempt);
             if (!(*screenStandby)) uiPresent(&gUi);
-            for (int w = 0; w < 30 && WHBProcIsRunning(); w++) {
+            for (int w = 0; w < 30 && uiProcIsRunning(); w++) {
                 uint32_t b = uiPollButtons();
-                if (b & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+                if (b & VPAD_BUTTON_B) {
                     res = -1;
                     break;
                 }
@@ -2181,7 +2181,7 @@ static void renderKeepAwakeScreen(
     uiSetTask(&gUi, stepBuf, "Keep-Awake Sync Mode", statusBuf, downloadsActive ? UI_TONE_INFO : UI_TONE_SUCCESS);
     uiClearProgress(&gUi);
     copyBounded(gUi.progress_right, sizeof(gUi.progress_right), tipBuf);
-    uiSetFooter(&gUi, "[B / HOME] Exit to Wii U Menu", "Auto Power-Down: PAUSED");
+    uiSetFooter(&gUi, "[B] Exit to Wii U Menu", "Auto Power-Down: PAUSED");
     uiPresent(&gUi);
 }
 
@@ -2218,7 +2218,7 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
 
     renderKeepAwakeScreen(0, 0, autoExitAfterQueue, hasServerCfg, false, false, 0);
 
-    while (WHBProcIsRunning()) {
+    while (uiProcIsRunning()) {
         uint32_t btns = uiPollButtons();
         if (btns != 0) {
             if (screenStandby) {
@@ -2233,7 +2233,7 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
                 OSSleepTicks(OSMillisecondsToTicks(200));
                 continue;
             }
-            if (btns & (VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+            if (btns & VPAD_BUTTON_B) {
                 uiAddLog(&gUi, UI_TONE_INFO, "INFO", "Restoring Auto Power-Down and returning to Menu...");
                 uiPresent(&gUi);
                 break;
@@ -2390,6 +2390,26 @@ static void runKeepAwakeSyncLoop(FSAClientHandle fsa, const char *usbPath, int u
     writeSyncAwakeMarker(false);
 }
 
+static bool isLegacyMiiMakerOrHBL() {
+    uint64_t tid = OSGetTitleID();
+    return tid == 0x0005000013374842ULL ||
+           tid == 0x000500101004A000ULL ||
+           tid == 0x000500101004A100ULL ||
+           tid == 0x000500101004A200ULL;
+}
+
+static void exitToWiiUMenuCleanly() {
+    /* Ensure GamePad LCD is awake before handing display back to CafeOS */
+    uiSetGamePadStandby(false);
+
+    if (!isLegacyMiiMakerOrHBL() && uiProcIsRunning()) {
+        SYSLaunchMenu();
+        while (uiProcIsRunning()) {
+            OSSleepTicks(OSMillisecondsToTicks(16));
+        }
+    }
+}
+
 static void runSession() {
     if (Mocha_InitLibrary() != MOCHA_RESULT_SUCCESS) {
         uiSetMode(&gUi, "ERROR", UI_TONE_ERROR);
@@ -2398,6 +2418,7 @@ static void runSession() {
         uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Mocha_InitLibrary failed");
         uiPresent(&gUi);
         uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        exitToWiiUMenuCleanly();
         return;
     }
 
@@ -2410,6 +2431,7 @@ static void runSession() {
         uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "FSAAddClient failed");
         uiPresent(&gUi);
         uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        exitToWiiUMenuCleanly();
         FSAShutdown();
         Mocha_DeInitLibrary();
         return;
@@ -2422,6 +2444,7 @@ static void runSession() {
         uiAddLog(&gUi, UI_TONE_ERROR, "ERR", "Mocha_UnlockFSClientEx failed");
         uiPresent(&gUi);
         uiWaitSecondsOrExit(&gUi, 5, "Menu in");
+        exitToWiiUMenuCleanly();
         FSADelClient(fsa);
         FSAShutdown();
         Mocha_DeInitLibrary();
@@ -2448,17 +2471,12 @@ static void runSession() {
         runKeepAwakeSyncLoop(fsa, usbPath, usbTarget);
     }
 
+    /* Transition ProcUI cleanly to Wii U Menu BEFORE tearing down FSA/Mocha (matches AromaUpdater) */
+    exitToWiiUMenuCleanly();
+
     FSADelClient(fsa);
     FSAShutdown();
     Mocha_DeInitLibrary();
-}
-
-static bool isLegacyMiiMakerOrHBL() {
-    uint64_t tid = OSGetTitleID();
-    return tid == 0x0005000013374842ULL ||
-           tid == 0x000500101004A000ULL ||
-           tid == 0x000500101004A100ULL ||
-           tid == 0x000500101004A200ULL;
 }
 
 int main(int argc, char **argv) {
@@ -2480,13 +2498,6 @@ int main(int argc, char **argv) {
 
     if (wasAPDEnabled) {
         IMEnableAPD();
-    }
-
-    if (!isLegacyMiiMakerOrHBL()) {
-        SYSLaunchMenu();
-        while (WHBProcIsRunning()) {
-            OSSleepTicks(OSMillisecondsToTicks(16));
-        }
     }
 
     uiShutdown();

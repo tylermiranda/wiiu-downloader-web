@@ -72,6 +72,7 @@ void uiRenderCanvas(const UiState *st, int width, int height, UiClearFn clearFn,
 /* Wii U OSScreen + MEM1 + ProcUI lifecycle & VPAD input */
 bool uiInit(void);
 void uiShutdown(void);
+bool uiProcIsRunning(void);
 void uiPresent(const UiState *st);
 uint32_t uiPollButtons(void);
 bool uiPollButtonPressed(uint32_t buttonMask);

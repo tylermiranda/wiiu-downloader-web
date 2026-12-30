@@ -750,11 +750,26 @@ static uint32_t sTvSize = 0;
 static uint32_t sDrcSize = 0;
 static bool sAcquired = false;
 static bool sInited = false;
+static bool sProcRunning = true;
 static uint32_t sPrevButtons = 0;
 static OSTime sStartTime = 0;
 
+bool uiProcIsRunning(void) {
+    if (!sProcRunning) {
+        return false;
+    }
+    if (!WHBProcIsRunning()) {
+        sProcRunning = false;
+        return false;
+    }
+    return true;
+}
+
 static uint32_t uiProcAcquire(void *context) {
     (void)context;
+    if (sAcquired) {
+        return 0;
+    }
     MEMHeapHandle mem1 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM1);
     MEMRecordStateForFrmHeap(mem1, UI_MEM1_TAG);
 
@@ -767,18 +782,6 @@ static uint32_t uiProcAcquire(void *context) {
     if (sTvBuf && sDrcBuf) {
         OSScreenSetBufferEx(SCREEN_TV, sTvBuf);
         OSScreenSetBufferEx(SCREEN_DRC, sDrcBuf);
-        OSScreenEnableEx(SCREEN_TV, TRUE);
-        OSScreenEnableEx(SCREEN_DRC, TRUE);
-
-        /* Clear both front and back buffers so no stale frame ever flashes */
-        for (int i = 0; i < 2; i++) {
-            OSScreenClearBufferEx(SCREEN_TV, COL_BG);
-            OSScreenClearBufferEx(SCREEN_DRC, COL_BG);
-            DCFlushRange(sTvBuf, sTvSize);
-            DCFlushRange(sDrcBuf, sDrcSize);
-            OSScreenFlipBuffersEx(SCREEN_TV);
-            OSScreenFlipBuffersEx(SCREEN_DRC);
-        }
         sAcquired = true;
     }
     return 0;
@@ -787,8 +790,7 @@ static uint32_t uiProcAcquire(void *context) {
 static uint32_t uiProcRelease(void *context) {
     (void)context;
     if (sAcquired) {
-        OSScreenEnableEx(SCREEN_TV, FALSE);
-        OSScreenEnableEx(SCREEN_DRC, FALSE);
+        /* Never call OSScreenEnableEx(..., FALSE) here: CafeOS/Wii U Menu takes over display scanout */
         MEMHeapHandle mem1 = MEMGetBaseHeapHandle(MEM_BASE_HEAP_MEM1);
         MEMFreeByStateToFrmHeap(mem1, UI_MEM1_TAG);
         sTvBuf = nullptr;
@@ -810,10 +812,24 @@ static void osScreenPutPxCb(void *ctx, int x, int y, uint32_t rgbx) {
 
 bool uiInit(void) {
     if (sInited) return true;
+    sProcRunning = true;
     OSScreenInit();
+    uiProcAcquire(nullptr);
+    if (sAcquired) {
+        OSScreenEnableEx(SCREEN_TV, TRUE);
+        OSScreenEnableEx(SCREEN_DRC, TRUE);
+        /* Clear both front and back buffers so no stale frame ever flashes */
+        for (int i = 0; i < 2; i++) {
+            OSScreenClearBufferEx(SCREEN_TV, COL_BG);
+            OSScreenClearBufferEx(SCREEN_DRC, COL_BG);
+            DCFlushRange(sTvBuf, sTvSize);
+            DCFlushRange(sDrcBuf, sDrcSize);
+            OSScreenFlipBuffersEx(SCREEN_TV);
+            OSScreenFlipBuffersEx(SCREEN_DRC);
+        }
+    }
     ProcUIRegisterCallback(PROCUI_CALLBACK_ACQUIRE, uiProcAcquire, nullptr, 100);
     ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, uiProcRelease, nullptr, 100);
-    uiProcAcquire(nullptr);
     sStartTime = OSGetSystemTime();
     sPrevButtons = 0;
     sInited = true;
@@ -822,8 +838,13 @@ bool uiInit(void) {
 
 void uiShutdown(void) {
     if (!sInited) return;
-    uiProcRelease(nullptr);
-    OSScreenShutdown();
+    /* Match WUT WHBLogConsoleFree & AromaUpdater DrawUtils::DeInit:
+     * NEVER call OSScreenShutdown() after ProcUI already released foreground (!sAcquired),
+     * or CafeOS hangs on a black screen with GamePad display off during Wii U Menu handoff. */
+    if (sAcquired) {
+        OSScreenShutdown();
+        uiProcRelease(nullptr);
+    }
     sInited = false;
 }
 
@@ -862,23 +883,29 @@ bool uiPollButtonPressed(uint32_t buttonMask) {
     return (uiPollButtons() & buttonMask) != 0;
 }
 
+static bool sStandbyActive = false;
+
 void uiSetGamePadStandby(bool standby) {
+    if (standby == sStandbyActive) {
+        return;
+    }
+    sStandbyActive = standby;
     VPADSetLcdMode(VPAD_CHAN_0, standby ? VPAD_LCD_STANDBY : VPAD_LCD_ON);
 }
 
 bool uiPollExitRequested(void) {
-    if (!WHBProcIsRunning()) {
+    if (!uiProcIsRunning()) {
         return true;
     }
-    return uiPollButtonPressed(VPAD_BUTTON_B | VPAD_BUTTON_A | VPAD_BUTTON_HOME);
+    return uiPollButtonPressed(VPAD_BUTTON_B | VPAD_BUTTON_A);
 }
 
 bool uiPollCancelRequested(UiState *st) {
-    if (!WHBProcIsRunning()) {
+    if (!uiProcIsRunning()) {
         if (st) st->cancel_requested = true;
         return true;
     }
-    if (uiPollButtonPressed(VPAD_BUTTON_B | VPAD_BUTTON_HOME)) {
+    if (uiPollButtonPressed(VPAD_BUTTON_B)) {
         if (st && !st->cancel_requested) {
             st->cancel_requested = true;
             uiAddLog(st, UI_TONE_WARN, "WARN", "Cancel requested: stopping after current operation");
@@ -902,7 +929,7 @@ void uiWaitSecondsOrExit(UiState *st, int seconds, const char *exitPrefix) {
             lastSec = rem;
             char rightBuf[48];
             snprintf(rightBuf, sizeof(rightBuf), "%s %ds", exitPrefix ? exitPrefix : "Menu in", rem);
-            uiSetFooter(st, "[B / A / HOME] Return to Wii U Menu", rightBuf);
+            uiSetFooter(st, "[B / A] Return to Wii U Menu", rightBuf);
             uiPresent(st);
         }
         OSSleepTicks(OSMillisecondsToTicks(100));
